@@ -89,6 +89,7 @@ const Slot = struct {
 var g_lock: c.os_unfair_lock = .{};
 var g_slots: [max_apps]Slot = @splat(.{});
 var g_handlers: std.EnumArray(Job, ?Handler) = .initFill(null);
+var g_stop_handler: ?Handler = null;
 var g_accepting: bool = true;
 // Tracks every scheduled lane until it goes idle, so shutdown can drain
 // in-flight jobs before releasing shared main-thread resources.
@@ -99,6 +100,12 @@ pub fn setHandler(job: Job, handler: Handler) void {
     g_handlers.set(job, handler);
 }
 
+/// Register cleanup that runs on each app's interactive lane after pending
+/// jobs are discarded and executing jobs return. Set before submitting work.
+pub fn setStopHandler(handler: ?Handler) void {
+    g_stop_handler = handler;
+}
+
 /// Allow new jobs to be submitted after a prior `stop()`. Main thread.
 pub fn start() void {
     c.os_unfair_lock_lock(&g_lock);
@@ -107,19 +114,38 @@ pub fn start() void {
 }
 
 /// Reject new jobs, drop pending work not yet started, and wait for every
-/// in-flight job to return. Main thread, during shutdown.
+/// in-flight job and per-app cleanup to return. Main thread, during shutdown.
 pub fn stop() void {
     const group = blk: {
         c.os_unfair_lock_lock(&g_lock);
         defer c.os_unfair_lock_unlock(&g_lock);
         g_accepting = false;
-        for (&g_slots) |*slot| {
+        for (&g_slots, 0..) |*slot, index| {
             slot.interactive.pending = .empty;
             slot.background.pending = .empty;
+            if (g_stop_handler != null and slot.pid != 0) {
+                if (slot.interactive.queue) |queue| {
+                    // Every existing interactive queue has an in-flight group.
+                    // Serial ordering keeps cleanup behind any executing AX write.
+                    const group = g_inflight orelse continue;
+                    c.dispatch_group_enter(group);
+                    c.dispatch_async_f(queue, encodeContext(index, .interactive), cleanupApp);
+                }
+            }
         }
         break :blk g_inflight;
     };
     if (group != null) _ = c.dispatch_group_wait(group, c.DISPATCH_TIME_FOREVER);
+}
+
+fn cleanupApp(context: ?*anyopaque) callconv(.c) void {
+    const index = decodeContext(context).index;
+    c.os_unfair_lock_lock(&g_lock);
+    const slot = &g_slots[index];
+    const app: App = .{ .pid = slot.pid, .index = index, .generation = slot.generation };
+    c.os_unfair_lock_unlock(&g_lock);
+    if (app.pid != 0) g_stop_handler.?(app);
+    c.dispatch_group_leave(g_inflight);
 }
 
 /// Run `job` for `pid` on its app's lane. False when stopped or when every
@@ -463,6 +489,11 @@ test "stop drains in-flight jobs and rejects submits until start" {
         var started: c.dispatch_semaphore_t = null;
         var gate: c.dispatch_semaphore_t = null;
         var finished: std.atomic.Value(bool) = .init(false);
+        var cleaned: std.atomic.Value(bool) = .init(false);
+
+        fn cleanup(app: App) void {
+            if (app.pid == 5020) cleaned.store(finished.load(.acquire), .release);
+        }
 
         fn handler(app: App) void {
             _ = c.dispatch_semaphore_signal(started);
@@ -482,6 +513,7 @@ test "stop drains in-flight jobs and rejects submits until start" {
     Probe.gate = c.dispatch_semaphore_create(0);
     Probe.finished.store(false, .release);
     defer {
+        setStopHandler(null);
         start();
         c.dispatch_release(.{ ._dsema = Probe.started });
         c.dispatch_release(.{ ._dsema = Probe.gate });
@@ -490,6 +522,7 @@ test "stop drains in-flight jobs and rejects submits until start" {
     const pid = 5020;
     defer forget(pid);
     setHandler(.write, Probe.handler);
+    setStopHandler(Probe.cleanup);
     try std.testing.expect(submit(pid, .write));
     _ = c.dispatch_semaphore_wait(Probe.started, c.DISPATCH_TIME_FOREVER);
 
@@ -498,14 +531,23 @@ test "stop drains in-flight jobs and rejects submits until start" {
 
     stop();
     try std.testing.expect(Probe.finished.load(.acquire));
+    try std.testing.expect(Probe.cleaned.load(.acquire));
     try std.testing.expect(!submit(pid, .write));
     try std.testing.expectEqual(@as(?c.dispatch_queue_t, null), retainQueue(pid));
 
     start();
     Probe.finished.store(false, .release);
+    Probe.cleaned.store(false, .release);
     try std.testing.expect(submit(pid, .write));
     _ = c.dispatch_semaphore_wait(Probe.started, c.DISPATCH_TIME_FOREVER);
     _ = c.dispatch_semaphore_signal(Probe.gate);
     stop();
     try std.testing.expect(Probe.finished.load(.acquire));
+    try std.testing.expect(Probe.cleaned.load(.acquire));
+
+    // Idle apps can still hold external state from an earlier animation.
+    start();
+    Probe.cleaned.store(false, .release);
+    stop();
+    try std.testing.expect(Probe.cleaned.load(.acquire));
 }

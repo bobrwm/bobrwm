@@ -131,6 +131,24 @@ pub fn init(on_failure: FailureFn, activate: ActivateFn) void {
     g_activate = activate;
     app_queue.setHandler(.write, runWrites);
     app_queue.setHandler(.focus, runFocus);
+    app_queue.setStopHandler(stopApp);
+}
+
+fn stopApp(app: app_queue.App) void {
+    const state = appState(app);
+    // Shutdown discards pending geometry, including the final animation write.
+    // Restore on this same serial lane after any in-flight burst has returned.
+    if (state.enhanced_ui_suspended) {
+        if (c.AXUIElementCreateApplication(app.pid)) |ax_app| {
+            defer c.CFRelease(@ptrCast(ax_app));
+            _ = c.AXUIElementSetMessagingTimeout(ax_app, messaging_timeout_seconds);
+            if (c.AXUIElementSetAttributeValue(ax_app, ax.strings().?.enhanced_ui_attr, c.kCFBooleanTrue) != c.kAXErrorSuccess) {
+                log.warn("failed to restore enhanced UI during shutdown pid={d}", .{app.pid});
+            }
+        }
+    }
+    state.dropElements();
+    forgetApp(app.pid);
 }
 
 /// Queue `frame` for `wid`. Returns false only when the tables are full, in
@@ -246,7 +264,7 @@ pub fn endAnimation(pid: i32) void {
             hold.* = .{};
             break :blk false;
         }
-        break :blk true;
+        break :blk !hasPendingLocked(pid);
     };
     if (should_wake) _ = app_queue.submit(pid, .write);
 }

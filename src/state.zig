@@ -3687,6 +3687,26 @@ test "direct native Space switch preserves follow-focus target over workspace fo
     try testing.expectEqual(std.meta.Tag(Effect).native_switch_completed, std.meta.activeTag(landed.effects[0]));
     try testing.expectEqual(std.meta.Tag(Effect).focus_followed_window, std.meta.activeTag(landed.effects[1]));
     try testing.expectEqual(@as(WindowId, 700), landed.effects[1].focus_followed_window.window_id);
+
+    // A followed window may close or move away before the Space lands.
+    // Both cases still need the normal workspace focus handoff.
+    for ([_]bool{ false, true }) |moved_away| {
+        var missing = reduceCopy(model, .{ .remove_window = 700 }).model;
+        if (moved_away) missing = reduceCopy(missing, .{ .adopt_window = .{
+            .window_id = 700,
+            .process_id = 77,
+            .space_key = .{ .id = 101 },
+        } }).model;
+        const fallback = reduceCopy(missing, .{ .native_topology_observed = .{
+            .topology = &testTopology(103, null),
+            .epoch = epoch,
+            .at_ms = 116,
+            .is_animating = false,
+        } });
+        try testing.expectEqual(@as(u8, 2), fallback.effect_count);
+        try testing.expectEqual(std.meta.Tag(Effect).workspace_switch_ready, std.meta.activeTag(fallback.effects[1]));
+        try testing.expectEqual(@as(WorkspaceId, 3), fallback.effects[1].workspace_switch_ready.target.workspace_id);
+    }
 }
 
 test "cross-display move to a visible workspace skips native Space move" {
