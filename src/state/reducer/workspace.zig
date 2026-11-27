@@ -1187,6 +1187,7 @@ pub fn finishSwitch(
             // Dock swipes focus whatever app was last active on the Space;
             // direct bridged switches only swap Space visibility, so BobrWM
             // hands focus to the target workspace explicitly.
+            var focused_followed = false;
             if (pending.request.follow_window_id) |window_id| followed: {
                 const leader = transition.model.window(transition.model.windowTabLeader(window_id)) orelse break :followed;
                 if (!leader.space_key.eql(pending.request.target.key)) break :followed;
@@ -1198,7 +1199,9 @@ pub fn finishSwitch(
                     .process_id = leader.process_id,
                     .window_id = transition.model.windowTabActive(leader.window_id),
                 } });
-            } else if (pending.is_direct or pending.phase == .waiting_for_idle) {
+                focused_followed = true;
+            }
+            if (!focused_followed and (pending.is_direct or pending.phase == .waiting_for_idle)) {
                 transition.addEffect(.{ .workspace_switch_ready = .{ .target = landed } });
             }
         }

@@ -335,7 +335,9 @@ fn changedAxes(from: window_mod.Window.Frame, to: window_mod.Window.Frame) Chang
 fn placeFinal(pid: i32, wid: u32, from: window_mod.Window.Frame, to: window_mod.Window.Frame) bool {
     const kind: ax_writer.Write = switch (changedAxes(from, to)) {
         .position_only => .position_only,
-        .size_only => .size_only,
+        // A resize may shift the actual origin, even when queued endpoints
+        // agree. Reassert it once at completion, not on every animation tick.
+        .size_only => .{ .position = true, .size = true },
         .both => .frame,
     };
     return ax_writer.write(pid, wid, to, kind);
