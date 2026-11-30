@@ -3343,14 +3343,21 @@ fn requestAppTermination() void {
 }
 
 fn handleIpcRequest(request: ipc_transport.Request) void {
-    defer _ = std.c.close(request.fd);
     const started_ns = nanoTimestamp();
     const cmd = request.command();
     log.debug("[trace] ipc recv fd={} bytes={} cmd={s}", .{ request.fd, request.len, cmd });
 
-    ipcDispatch(cmd, request.fd);
+    var response = ipc.Response.init(g_allocator);
+    defer response.deinit();
+
+    ipcDispatch(cmd, &response);
     const elapsed_ms = @divTrunc(nanoTimestamp() - started_ns, std.time.ns_per_ms);
     log.debug("[trace] ipc handled fd={} cmd={s} elapsed_ms={}", .{ request.fd, cmd, elapsed_ms });
+
+    // The writer queue owns the socket now: it writes the response off the
+    // main thread and closes the fd, so a client that stops reading cannot
+    // stall the drain.
+    g_ipc_transport.submitResponse(request.fd, response.items());
 }
 
 fn drainIpcRequests() void {
@@ -7605,7 +7612,7 @@ fn focusDirectionFromIpc(direction: ipc.IpcCommand.FocusDir) state_mod.FocusDire
 
 // IPC command dispatch
 
-fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
+fn ipcDispatch(cmd: []const u8, response: *ipc.Response) void {
     const started_ns = nanoTimestamp();
     defer {
         const elapsed_ms = @divTrunc(nanoTimestamp() - started_ns, std.time.ns_per_ms);
@@ -7613,83 +7620,83 @@ fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
     }
 
     const command = ipc.IpcCommand.parse(cmd) orelse {
-        ipc.writeResponse(client_fd, "err: unknown or invalid command\n");
+        response.write("err: unknown or invalid command\n");
         return;
     };
 
     switch (command) {
         .retile => {
             retile();
-            ipc.writeResponse(client_fd, "ok\n");
+            response.write("ok\n");
         },
         .reload_config => {
             if (!reloadConfig()) {
-                ipc.writeResponse(client_fd, "err: config reload failed; current config kept\n");
+                response.write("err: config reload failed; current config kept\n");
             }
         },
         .toggle_split => {
             dispatchStateEvent(.toggle_split_mode);
-            ipc.writeResponse(client_fd, "ok\n");
+            response.write("ok\n");
         },
         .focus => |dir| {
             focusDirection(focusDirectionFromIpc(dir));
-            ipc.writeResponse(client_fd, "ok\n");
+            response.write("ok\n");
         },
         .focus_workspace => |target| {
             switch (target) {
                 .prev => {
                     if (!switchAdjacentWorkspaceHandled(.previous)) {
-                        ipc.writeResponse(client_fd, "pass\n");
+                        response.write("pass\n");
                         return;
                     }
                 },
                 .next => {
                     if (!switchAdjacentWorkspaceHandled(.next)) {
-                        ipc.writeResponse(client_fd, "pass\n");
+                        response.write("pass\n");
                         return;
                     }
                 },
                 .index => |n| switchWorkspace(n),
             }
-            ipc.writeResponse(client_fd, "ok\n");
+            response.write("ok\n");
         },
         .move_to_workspace => |n| {
             moveWindowToWorkspace(n);
-            ipc.writeResponse(client_fd, "ok\n");
+            response.write("ok\n");
         },
         .move_to_display => |n| {
             moveWindowToDisplay(n);
-            ipc.writeResponse(client_fd, "ok\n");
+            response.write("ok\n");
         },
         .move_workspace_to_display => |target| switch (target) {
             .next => {
                 moveWorkspaceToDisplayNext();
-                ipc.writeResponse(client_fd, "ok\n");
+                response.write("ok\n");
             },
             .prev => {
                 moveWorkspaceToDisplayPrev();
-                ipc.writeResponse(client_fd, "ok\n");
+                response.write("ok\n");
             },
             .index => |n| {
                 if (n == 0) {
-                    ipc.writeResponse(client_fd, "err: display number starts at 1\n");
+                    response.write("err: display number starts at 1\n");
                     return;
                 }
                 moveWorkspaceToDisplay(@as(usize, n) - 1);
-                ipc.writeResponse(client_fd, "ok\n");
+                response.write("ok\n");
             },
         },
         .bsp_ratio_rel => |delta| {
             const ctx = focusedLayoutContext() orelse {
-                ipc.writeResponse(client_fd, "err: no focused managed window\n");
+                response.write("err: no focused managed window\n");
                 return;
             };
             if (ctx.layout_kind != .bsp) {
-                ipc.writeResponse(client_fd, "err: not in bsp mode\n");
+                response.write("err: not in bsp mode\n");
                 return;
             }
             if (!g_state.layout.hasParentSplit(ctx.workspace.key, ctx.focused_wid)) {
-                ipc.writeResponse(client_fd, "err: no parent split\n");
+                response.write("err: no parent split\n");
                 return;
             }
             dispatchLayoutCommand(.{ .adjust_parent_ratio = .{
@@ -7697,19 +7704,19 @@ fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
                 .window_id = ctx.focused_wid,
                 .delta = delta,
             } }, ctx.workspace.display_id);
-            ipc.writeResponse(client_fd, "ok\n");
+            response.write("ok\n");
         },
         .bsp_ratio_abs => |ratio| {
             const ctx = focusedLayoutContext() orelse {
-                ipc.writeResponse(client_fd, "err: no focused managed window\n");
+                response.write("err: no focused managed window\n");
                 return;
             };
             if (ctx.layout_kind != .bsp) {
-                ipc.writeResponse(client_fd, "err: not in bsp mode\n");
+                response.write("err: not in bsp mode\n");
                 return;
             }
             if (!g_state.layout.hasParentSplit(ctx.workspace.key, ctx.focused_wid)) {
-                ipc.writeResponse(client_fd, "err: no parent split\n");
+                response.write("err: no parent split\n");
                 return;
             }
             dispatchLayoutCommand(.{ .set_parent_ratio = .{
@@ -7717,81 +7724,81 @@ fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
                 .window_id = ctx.focused_wid,
                 .ratio = ratio,
             } }, ctx.workspace.display_id);
-            ipc.writeResponse(client_fd, "ok\n");
+            response.write("ok\n");
         },
         .bsp_insert_point => |point| {
             dispatchStateEvent(.{ .set_insert_point = point });
-            ipc.writeResponse(client_fd, "ok\n");
+            response.write("ok\n");
         },
         .bsp_mirror => |axis| {
             const ctx = focusedLayoutContext() orelse {
-                ipc.writeResponse(client_fd, "err: no focused managed window\n");
+                response.write("err: no focused managed window\n");
                 return;
             };
             if (ctx.layout_kind != .bsp) {
-                ipc.writeResponse(client_fd, "err: not in bsp mode\n");
+                response.write("err: not in bsp mode\n");
                 return;
             }
             dispatchLayoutCommand(.{ .mirror = .{
                 .space_key = ctx.workspace.key,
                 .axis = axis,
             } }, ctx.workspace.display_id);
-            ipc.writeResponse(client_fd, "ok\n");
+            response.write("ok\n");
         },
         .bsp_equalize => {
             const ctx = focusedLayoutContext() orelse {
-                ipc.writeResponse(client_fd, "err: no focused managed window\n");
+                response.write("err: no focused managed window\n");
                 return;
             };
             if (ctx.layout_kind != .bsp) {
-                ipc.writeResponse(client_fd, "err: not in bsp mode\n");
+                response.write("err: not in bsp mode\n");
                 return;
             }
             dispatchLayoutCommand(.{ .equalize = .{
                 .space_key = ctx.workspace.key,
                 .ratio = g_config.bsp_split_ratio,
             } }, ctx.workspace.display_id);
-            ipc.writeResponse(client_fd, "ok\n");
+            response.write("ok\n");
         },
         .bsp_balance => {
             const ctx = focusedLayoutContext() orelse {
-                ipc.writeResponse(client_fd, "err: no focused managed window\n");
+                response.write("err: no focused managed window\n");
                 return;
             };
             if (ctx.layout_kind != .bsp) {
-                ipc.writeResponse(client_fd, "err: not in bsp mode\n");
+                response.write("err: not in bsp mode\n");
                 return;
             }
             dispatchLayoutCommand(.{ .balance = ctx.workspace.key }, ctx.workspace.display_id);
-            ipc.writeResponse(client_fd, "ok\n");
+            response.write("ok\n");
         },
         .bsp_rotate => |degrees| {
             if (!(degrees == 90 or degrees == 180 or degrees == 270)) {
-                ipc.writeResponse(client_fd, "err: expected 90|180|270\n");
+                response.write("err: expected 90|180|270\n");
                 return;
             }
             const ctx = focusedLayoutContext() orelse {
-                ipc.writeResponse(client_fd, "err: no focused managed window\n");
+                response.write("err: no focused managed window\n");
                 return;
             };
             if (ctx.layout_kind != .bsp) {
-                ipc.writeResponse(client_fd, "err: not in bsp mode\n");
+                response.write("err: not in bsp mode\n");
                 return;
             }
             dispatchLayoutCommand(.{ .rotate = .{
                 .space_key = ctx.workspace.key,
                 .degrees = degrees,
             } }, ctx.workspace.display_id);
-            ipc.writeResponse(client_fd, "ok\n");
+            response.write("ok\n");
         },
-        .query_windows => |format| ipcQueryWindows(client_fd, format),
-        .query_workspaces => |format| ipcQueryWorkspaces(client_fd, format),
-        .query_displays => |format| ipcQueryDisplays(client_fd, format),
-        .query_apps => |format| ipcQueryApps(client_fd, format),
+        .query_windows => |format| ipcQueryWindows(response, format),
+        .query_workspaces => |format| ipcQueryWorkspaces(response, format),
+        .query_displays => |format| ipcQueryDisplays(response, format),
+        .query_apps => |format| ipcQueryApps(response, format),
     }
 }
 
-fn ipcQueryWindows(fd: posix.socket_t, format: ipc.IpcCommand.QueryFormat) void {
+fn ipcQueryWindows(response: *ipc.Response, format: ipc.IpcCommand.QueryFormat) void {
     const started_ns = nanoTimestamp();
     const ws = activeWorkspace();
     var out: std.Io.Writer.Allocating = .init(g_allocator);
@@ -7833,12 +7840,12 @@ fn ipcQueryWindows(fd: posix.socket_t, format: ipc.IpcCommand.QueryFormat) void 
     }
 
     const payload = out.written();
-    ipc.writeResponse(fd, payload);
+    response.write(payload);
     const elapsed_ms = @divTrunc(nanoTimestamp() - started_ns, std.time.ns_per_ms);
     log.debug("[trace] query windows rows={} bytes={} elapsed_ms={}", .{ written, payload.len, elapsed_ms });
 }
 
-fn ipcQueryApps(fd: posix.socket_t, format: ipc.IpcCommand.QueryFormat) void {
+fn ipcQueryApps(response: *ipc.Response, format: ipc.IpcCommand.QueryFormat) void {
     const started_ns = nanoTimestamp();
     var out: std.Io.Writer.Allocating = .init(g_allocator);
     defer out.deinit();
@@ -7887,12 +7894,12 @@ fn ipcQueryApps(fd: posix.socket_t, format: ipc.IpcCommand.QueryFormat) void {
     }
 
     const payload = out.written();
-    ipc.writeResponse(fd, payload);
+    response.write(payload);
     const elapsed_ms = @divTrunc(nanoTimestamp() - started_ns, std.time.ns_per_ms);
     log.debug("[trace] query apps rows={} unique_pids={} bytes={} elapsed_ms={}", .{ written, seen_count, payload.len, elapsed_ms });
 }
 
-fn ipcQueryWorkspaces(fd: posix.socket_t, format: ipc.IpcCommand.QueryFormat) void {
+fn ipcQueryWorkspaces(response: *ipc.Response, format: ipc.IpcCommand.QueryFormat) void {
     const started_ns = nanoTimestamp();
     var out: std.Io.Writer.Allocating = .init(g_allocator);
     defer out.deinit();
@@ -7904,7 +7911,7 @@ fn ipcQueryWorkspaces(fd: posix.socket_t, format: ipc.IpcCommand.QueryFormat) vo
     }
 
     const payload = out.written();
-    ipc.writeResponse(fd, payload);
+    response.write(payload);
     const elapsed_ms = @divTrunc(nanoTimestamp() - started_ns, std.time.ns_per_ms);
     log.debug("[trace] query workspaces rows={} bytes={} elapsed_ms={}", .{ workspaceCount(), payload.len, elapsed_ms });
 }
@@ -7960,7 +7967,7 @@ fn writeWorkspaceJsonEntry(json: *std.json.Stringify, space: state_mod.SpaceRef)
     try json.endObject();
 }
 
-fn ipcQueryDisplays(fd: posix.socket_t, format: ipc.IpcCommand.QueryFormat) void {
+fn ipcQueryDisplays(response: *ipc.Response, format: ipc.IpcCommand.QueryFormat) void {
     var out: std.Io.Writer.Allocating = .init(g_allocator);
     defer out.deinit();
     const w = &out.writer;
@@ -8008,7 +8015,7 @@ fn ipcQueryDisplays(fd: posix.socket_t, format: ipc.IpcCommand.QueryFormat) void
         },
     }
 
-    ipc.writeResponse(fd, out.written());
+    response.write(out.written());
 }
 
 fn writeWindowJson(

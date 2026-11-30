@@ -8,6 +8,31 @@ const runtime_paths = @import("runtime_paths.zig");
 
 const log = std.log.scoped(.ipc);
 
+/// Accumulates an IPC response on the main thread. The bytes are handed to the
+/// transport's writer queue, which owns the socket write, so a slow or stalled
+/// client never blocks the main-thread drain.
+pub const Response = struct {
+    writer: std.Io.Writer.Allocating,
+
+    pub fn init(allocator: std.mem.Allocator) Response {
+        return .{ .writer = .init(allocator) };
+    }
+
+    pub fn deinit(self: *Response) void {
+        self.writer.deinit();
+    }
+
+    /// Append response bytes. Allocation failure drops the output; a response
+    /// is best-effort and the client sees a closed connection.
+    pub fn write(self: *Response, bytes: []const u8) void {
+        self.writer.writer.writeAll(bytes) catch {};
+    }
+
+    pub fn items(self: *Response) []const u8 {
+        return self.writer.written();
+    }
+};
+
 pub const IpcCommand = union(enum) {
     retile,
     reload_config,
