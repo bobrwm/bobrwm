@@ -139,6 +139,19 @@ enum EasingSetting: UInt8, CaseIterable, Identifiable {
     }
 }
 
+/// Mirrors the Zig `config.MenuBar` enum; the raw values cross the C ABI.
+enum MenuBarSetting: UInt8, CaseIterable, Identifiable {
+    case full
+    case minimal
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .full: "Full"
+        case .minimal: "Minimal"
+        }
+    }
+}
+
 struct EditableSettings: Equatable {
     var layout: LayoutSetting = .bsp
     var split: SplitSetting = .automatic
@@ -161,6 +174,7 @@ struct EditableSettings: Equatable {
     var swipeReversed = false
     var followAppResizes = false
     var autoReloadConfig = false
+    var menuBar: MenuBarSetting = .full
 
     init() {}
 
@@ -186,6 +200,7 @@ struct EditableSettings: Equatable {
         swipeReversed = raw.swipe_reverse
         followAppResizes = raw.follow_app_resizes
         autoReloadConfig = raw.auto_reload_config
+        menuBar = MenuBarSetting(rawValue: raw.menu_bar) ?? .full
     }
 
     var abiValue: BWSettings {
@@ -210,7 +225,8 @@ struct EditableSettings: Equatable {
             swipe_enabled: swipeEnabled,
             swipe_reverse: swipeReversed,
             follow_app_resizes: followAppResizes,
-            auto_reload_config: autoReloadConfig
+            auto_reload_config: autoReloadConfig,
+            menu_bar: menuBar.rawValue
         )
     }
 }
@@ -667,6 +683,17 @@ private struct GeneralPane: View {
             }
             Section {
                 Toggle("Start BobrWM at login", isOn: $model.settings.startAtLogin)
+            }
+
+            Section {
+                Picker("Menu bar", selection: $model.settings.menuBar) {
+                    ForEach(MenuBarSetting.allCases) { Text($0.title).tag($0) }
+                }
+            } header: {
+                Text("Menu Bar")
+            } footer: {
+                Text("Minimal shows a small menu (Settings, Reload, Quit) and skips the SwiftUI status view, using less memory.")
+                    .foregroundStyle(.secondary)
             }
 
             Section {

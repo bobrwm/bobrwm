@@ -34,6 +34,7 @@ typedef struct {
   bool swipe_reverse;
   bool follow_app_resizes;
   bool auto_reload_config;
+  uint8_t menu_bar;
 } BWSettings;
 
 // One per-app rule. `workspace` is 0 when the rule does not pin a workspace.
@@ -86,7 +87,7 @@ void bw_core_stop(void);
 void bw_core_menu_tracking_changed(bool is_open);
 void bw_app_terminate(void);
 
-void bw_menubar_init(BWMenuBarCallbacks callbacks, const char *config_path);
+void bw_menubar_init(BWMenuBarCallbacks callbacks, const char *config_path, uint8_t menu_bar);
 void bw_menubar_deinit(void);
 void bw_menubar_set_workspaces(const BWWorkspace *workspaces, size_t count);
 void bw_menubar_set_state(const BWWorkspaceState *states, size_t count);

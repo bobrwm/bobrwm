@@ -36,6 +36,7 @@ pub const Settings = extern struct {
     swipe_reverse: bool,
     follow_app_resizes: bool,
     auto_reload_config: bool,
+    menu_bar: u8,
 };
 
 /// Application-owned actions invoked by the Swift menu bar on the main thread.
@@ -94,7 +95,7 @@ pub const WorkspaceProcesses = struct {
     process_ids: []const i32,
 };
 
-extern fn bw_menubar_init(callbacks: Callbacks, config_path: ?[*:0]const u8) void;
+extern fn bw_menubar_init(callbacks: Callbacks, config_path: ?[*:0]const u8, menu_bar: u8) void;
 extern fn bw_menubar_deinit() void;
 extern fn bw_menubar_set_workspaces(workspaces: ?[*]const Workspace, count: usize) void;
 extern fn bw_menubar_set_state(states: ?[*]const WorkspaceState, count: usize) void;
@@ -129,7 +130,7 @@ pub fn init(
     std.debug.assert(!g_initialized);
     std.debug.assert(workspace_count > 0 and workspace_count <= workspace_mod.max_workspaces);
 
-    bw_menubar_init(callbacks, config_path);
+    bw_menubar_init(callbacks, config_path, @backingInt(config.menu_bar));
     g_initialized = true;
 
     updateWorkspaceMenu(workspace_count, config);
@@ -163,6 +164,7 @@ pub fn updateSettings(allocator: std.mem.Allocator, config: *const config_mod.Co
         .swipe_reverse = config.swipe.reverse,
         .follow_app_resizes = config.follow_app_resizes,
         .auto_reload_config = config.auto_reload_config,
+        .menu_bar = @backingInt(config.menu_bar),
     });
 }
 
