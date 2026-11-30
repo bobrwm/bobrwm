@@ -5,7 +5,11 @@ import SwiftUI
 final class MenuBarController: NSObject, StatusMenuActions {
     private let callbacks: BWMenuBarCallbacks
     private let settingsModel: SettingsModel
-    private let settingsWindow: SettingsWindowController
+    private let settingsActions: SettingsActions
+    /// Created on first open. The SwiftUI panes and their Combine
+    /// subscriptions pull in CoreUI/CoreAnimation state that would otherwise
+    /// sit unused for the whole session if Settings is never opened.
+    private var settingsWindow: SettingsWindowController?
     private let statusItem: NSStatusItem
     private let statusMenu = StatusMenu()
     private let statusModel = StatusModel()
@@ -15,12 +19,8 @@ final class MenuBarController: NSObject, StatusMenuActions {
 
     init(callbacks: BWMenuBarCallbacks, configPath: String?) {
         self.callbacks = callbacks
-        let model = SettingsModel(configPath: configPath)
-        settingsModel = model
-        settingsWindow = SettingsWindowController(
-            model: model,
-            actions: SettingsActions(callbacks: callbacks)
-        )
+        settingsModel = SettingsModel(configPath: configPath)
+        settingsActions = SettingsActions(callbacks: callbacks)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusView = StatusBarHostingView(rootView: StatusBarView(model: statusModel))
         super.init()
@@ -44,7 +44,7 @@ final class MenuBarController: NSObject, StatusMenuActions {
     }
 
     func tearDown() {
-        settingsWindow.close()
+        settingsWindow?.close()
         NSApplication.shared.mainMenu = nil
         statusItem.menu = nil
         statusView.removeFromSuperview()
@@ -130,8 +130,16 @@ final class MenuBarController: NSObject, StatusMenuActions {
     func showSettingsIfPermissionRequired() {
         settingsModel.refreshAccessibility()
         if !settingsModel.accessibilityGranted {
-            settingsWindow.show(pane: .general)
+            settingsWindowController().show(pane: .general)
         }
+    }
+
+    /// Build the settings window on first use and reuse it afterwards.
+    private func settingsWindowController() -> SettingsWindowController {
+        if let settingsWindow { return settingsWindow }
+        let window = SettingsWindowController(model: settingsModel, actions: settingsActions)
+        settingsWindow = window
+        return window
     }
 
     func setSettings(_ settings: BWSettings) {
@@ -185,7 +193,7 @@ final class MenuBarController: NSObject, StatusMenuActions {
     func retile(_ sender: NSMenuItem) { callbacks.retile() }
     func reloadConfig(_ sender: NSMenuItem) { _ = callbacks.reload_config() }
     func openConfig(_ sender: NSMenuItem) { callbacks.open_config() }
-    func showSettings(_ sender: NSMenuItem) { settingsWindow.show() }
+    func showSettings(_ sender: NSMenuItem) { settingsWindowController().show() }
     func openSpacesSettings(_ sender: NSMenuItem) { SpacesWarning.openSettings() }
 
     // An accessory app is never frontmost, so the panel would open behind
