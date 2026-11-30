@@ -39,11 +39,37 @@ pub const Request = struct {
 const RequestQueue = spsc_queue.Queue(Request, 16);
 const WakeFn = *const fn () void;
 
+/// A response queued for the writer lane. Owns the bytes and the client fd
+/// until the job closes the socket.
+const ResponseJob = struct {
+    fd: posix.socket_t,
+    bytes: []u8,
+};
+
+fn writeAndClose(fd: posix.socket_t, bytes: []const u8) void {
+    ipc.writeResponse(fd, bytes);
+    _ = std.c.close(fd);
+}
+
+fn runResponseJob(context: ?*anyopaque) callconv(.c) void {
+    const job: *ResponseJob = @ptrCast(@alignCast(context orelse return));
+    writeAndClose(job.fd, job.bytes);
+    std.heap.c_allocator.free(job.bytes);
+    std.heap.c_allocator.destroy(job);
+}
+
+/// Runs on the writer queue during `stop` to wait out earlier response jobs.
+fn drainBarrier(_: ?*anyopaque) callconv(.c) void {}
+
 pub const Transport = struct {
     const Self = @This();
 
     queue: RequestQueue = .{},
     dispatch_queue: c.dispatch_queue_t = null,
+    /// Serial lane that writes responses and closes client sockets off the
+    /// main thread. Null when creation failed; `submitResponse` then writes
+    /// synchronously as a fallback.
+    writer_queue: c.dispatch_queue_t = null,
     source: c.dispatch_source_t = null,
     cancel_done: c.dispatch_semaphore_t = null,
     stop_requested: std.atomic.Value(bool) = .init(false),
@@ -68,6 +94,11 @@ pub const Transport = struct {
             return error.DispatchQueueFailed;
         errdefer c.dispatch_release(.{ ._dq = dispatch_queue });
 
+        // Default-QoS writer lane: responses are small and fast, but a stalled
+        // client must never compete with UI work for CPU.
+        const writer_queue = c.dispatch_queue_create("com.bobrwm.ipc-writer", null);
+        errdefer if (writer_queue) |q| c.dispatch_release(.{ ._dq = q });
+
         const source = c.dispatch_source_create(
             cg_extra.DISPATCH_SOURCE_TYPE_READ(),
             @intCast(listener_fd),
@@ -80,6 +111,7 @@ pub const Transport = struct {
         self.stop_requested.store(false, .release);
         self.cancel_done = cancel_done;
         self.dispatch_queue = dispatch_queue;
+        self.writer_queue = writer_queue;
         self.source = source;
 
         c.dispatch_set_context(.{ ._ds = source }, self);
@@ -107,6 +139,14 @@ pub const Transport = struct {
             c.dispatch_release(.{ ._dq = dispatch_queue });
             self.dispatch_queue = null;
         }
+        // Drain queued responses so every client socket is written and closed
+        // before the queue is released. A stalled client bounds this wait by
+        // its per-write send timeout.
+        if (self.writer_queue) |writer_queue| {
+            c.dispatch_sync_f(writer_queue, null, drainBarrier);
+            c.dispatch_release(.{ ._dq = writer_queue });
+            self.writer_queue = null;
+        }
 
         while (self.queue.pop()) |request| {
             _ = std.c.close(request.fd);
@@ -118,6 +158,27 @@ pub const Transport = struct {
     /// Transfer ownership of the oldest complete request to the caller.
     pub fn pop(self: *Self) ?Request {
         return self.queue.pop();
+    }
+
+    /// Write `bytes` to `fd` and close it on the writer queue, taking ownership
+    /// of the socket. Falls back to a synchronous write when the queue is
+    /// unavailable or the job cannot be allocated.
+    pub fn submitResponse(self: *Self, fd: posix.socket_t, bytes: []const u8) void {
+        const queue = self.writer_queue orelse {
+            writeAndClose(fd, bytes);
+            return;
+        };
+        const job = std.heap.c_allocator.create(ResponseJob) catch {
+            writeAndClose(fd, bytes);
+            return;
+        };
+        const owned = std.heap.c_allocator.dupe(u8, bytes) catch {
+            std.heap.c_allocator.destroy(job);
+            writeAndClose(fd, bytes);
+            return;
+        };
+        job.* = .{ .fd = fd, .bytes = owned };
+        c.dispatch_async_f(queue, job, runResponseJob);
     }
 
     fn acceptReady(context: ?*anyopaque) callconv(.c) void {
@@ -289,6 +350,52 @@ test "transport accepts requests via dispatch read source and stops cleanly" {
     var reply: [16]u8 = undefined;
     const read_n = try posix.read(client_fd, &reply);
     try testing.expectEqualStrings("ok\n", reply[0..read_n]);
+}
+
+test "submitResponse writes and closes the client off the main thread" {
+    const testing = std.testing;
+    const Probe = struct {
+        var woken: c.dispatch_semaphore_t = null;
+
+        fn wake() void {
+            _ = c.dispatch_semaphore_signal(woken);
+        }
+    };
+    Probe.woken = c.dispatch_semaphore_create(0);
+    defer c.dispatch_release(.{ ._dsema = Probe.woken });
+
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/bobrwm-ipc-write-{d}.sock", .{std.c.getpid()}, 0);
+    defer _ = std.c.unlink(path.ptr);
+
+    const listener = try openTestSocket(path);
+    defer _ = std.c.close(listener.fd);
+
+    var transport: Transport = .{};
+    try transport.start(listener.fd, Probe.wake);
+    defer transport.stop();
+
+    const client_fd = std.c.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    try testing.expect(client_fd >= 0);
+    defer _ = std.c.close(client_fd);
+    try testing.expectEqual(@as(c_int, 0), std.c.connect(client_fd, @ptrCast(&listener.addr), @sizeOf(posix.sockaddr.un)));
+
+    const msg = "retile\n";
+    try testing.expectEqual(@as(isize, msg.len), std.c.write(client_fd, msg.ptr, msg.len));
+    try testing.expectEqual(@as(c_int, 0), std.c.shutdown(client_fd, std.c.SHUT.WR));
+
+    const wait_result = c.dispatch_semaphore_wait(Probe.woken, c.dispatch_time(c.DISPATCH_TIME_NOW, 2 * std.time.ns_per_s));
+    try testing.expectEqual(@as(c_long, 0), wait_result);
+    const req = transport.pop() orelse return error.TestUnexpectedResult;
+
+    // submitResponse owns the fd: it writes the bytes and closes the socket.
+    transport.submitResponse(req.fd, "ok\n");
+
+    var reply: [16]u8 = undefined;
+    const read_n = try posix.read(client_fd, &reply);
+    try testing.expectEqualStrings("ok\n", reply[0..read_n]);
+    // EOF proves the writer closed the socket after writing.
+    try testing.expectEqual(@as(usize, 0), try posix.read(client_fd, &reply));
 }
 
 test "transport returns busy when queue is full and stops promptly with a silent client" {
