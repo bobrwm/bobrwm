@@ -12,6 +12,16 @@ const log = std.log.scoped(.config);
 
 // Config types
 
+/// How much of the menu bar BobrWM shows. Mirrored by the Swift
+/// `MenuBarSetting` enum; the raw values cross the C ABI.
+pub const MenuBar = enum(u8) {
+    /// Draw the workspace chips and the full menu.
+    full = 0,
+    /// Keep only a small status item whose menu holds Settings, Reload, and
+    /// Quit. Skips the SwiftUI status view, so idle memory is lower.
+    minimal = 1,
+};
+
 pub const Config = struct {
     /// Drop the built-in keybinds, keeping only your own. In `init.lua`, call
     /// `bobrwm.keymap.clear()` before your `bobrwm.keymap.set` calls.
@@ -117,6 +127,11 @@ pub const Config = struct {
     /// removes its overrides. An invalid save keeps the current config, and
     /// fixing a required module retries the reload.
     auto_reload_config: bool = false,
+    /// How much the menu bar shows. `"full"` draws the workspace chips and the
+    /// full menu; `"minimal"` keeps a small status item whose menu holds
+    /// Settings, Reload, and Quit, which avoids building the SwiftUI status
+    /// view and uses less memory.
+    menu_bar: MenuBar = .full,
 
     /// Look up the assigned workspace for a given bundle identifier. `app_rules`
     /// take precedence; `workspace_assignments` is a fallback alias.

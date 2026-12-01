@@ -5,49 +5,42 @@ import SwiftUI
 final class MenuBarController: NSObject, StatusMenuActions {
     private let callbacks: BWMenuBarCallbacks
     private let settingsModel: SettingsModel
-    private let settingsWindow: SettingsWindowController
+    private let settingsActions: SettingsActions
+    /// Created on first open. The SwiftUI panes and their Combine
+    /// subscriptions pull in CoreUI/CoreAnimation state that would otherwise
+    /// sit unused for the whole session if Settings is never opened.
+    private var settingsWindow: SettingsWindowController?
+    /// Which status-bar presentation is installed. Switched live from the
+    /// daemon's settings snapshot.
+    private var menuBarMode: MenuBarSetting
     private let statusItem: NSStatusItem
     private let statusMenu = StatusMenu()
     private let statusModel = StatusModel()
-    private let statusView: StatusBarHostingView
+    /// Present only in `.full` mode; `.minimal` never constructs the SwiftUI
+    /// status view.
+    private var statusView: StatusBarHostingView?
 
     private var applicationNamesByProcessID: [Int32: String] = [:]
 
-    init(callbacks: BWMenuBarCallbacks, configPath: String?) {
+    init(callbacks: BWMenuBarCallbacks, configPath: String?, menuBar: UInt8) {
         self.callbacks = callbacks
-        let model = SettingsModel(configPath: configPath)
-        settingsModel = model
-        settingsWindow = SettingsWindowController(
-            model: model,
-            actions: SettingsActions(callbacks: callbacks)
-        )
+        settingsModel = SettingsModel(configPath: configPath)
+        settingsActions = SettingsActions(callbacks: callbacks)
+        menuBarMode = MenuBarSetting(rawValue: menuBar) ?? .full
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusView = StatusBarHostingView(rootView: StatusBarView(model: statusModel))
         super.init()
 
-        statusItem.menu = statusMenu.menu
         NSApplication.shared.mainMenu = MainMenu.make(target: self)
-
-        if let button = statusItem.button {
-            button.title = ""
-            // Deliberately not constrained to the button: the button's width
-            // comes from statusItem.length, which is set from this view's
-            // fitting size, so pinning the edges would feed that back into
-            // itself and the measured width would only ever grow.
-            statusView.translatesAutoresizingMaskIntoConstraints = true
-            statusView.sizingOptions = [.intrinsicContentSize]
-            button.addSubview(statusView)
-            button.setAccessibilityLabel("BobrWM")
-        }
-
+        statusItem.button?.setAccessibilityLabel("BobrWM")
+        configureStatusItem(for: menuBarMode, force: true)
         rebuild()
     }
 
     func tearDown() {
-        settingsWindow.close()
+        settingsWindow?.close()
         NSApplication.shared.mainMenu = nil
         statusItem.menu = nil
-        statusView.removeFromSuperview()
+        statusView?.removeFromSuperview()
         NSStatusBar.system.removeStatusItem(statusItem)
     }
 
@@ -130,12 +123,88 @@ final class MenuBarController: NSObject, StatusMenuActions {
     func showSettingsIfPermissionRequired() {
         settingsModel.refreshAccessibility()
         if !settingsModel.accessibilityGranted {
-            settingsWindow.show(pane: .general)
+            settingsWindowController().show(pane: .general)
         }
+    }
+
+    /// Build the settings window on first use and reuse it afterwards.
+    private func settingsWindowController() -> SettingsWindowController {
+        if let settingsWindow { return settingsWindow }
+        let window = SettingsWindowController(model: settingsModel, actions: settingsActions)
+        settingsWindow = window
+        return window
+    }
+
+    /// Install the status-bar presentation for `mode`, replacing whatever is
+    /// currently there. `.full` hosts the SwiftUI chips view and the workspace
+    /// menu; `.minimal` is a plain title with a Quit-only menu, so the SwiftUI
+    /// status view is never built.
+    private func configureStatusItem(for mode: MenuBarSetting, force: Bool = false) {
+        guard force || mode != menuBarMode else { return }
+        menuBarMode = mode
+        statusView?.removeFromSuperview()
+        statusView = nil
+        statusItem.menu = nil
+
+        switch mode {
+        case .full:
+            // Deliberately not constrained to the button: the button's width
+            // comes from statusItem.length, which is set from this view's
+            // fitting size, so pinning the edges feeds that back into itself
+            // and the measured width would only ever grow.
+            let view = StatusBarHostingView(rootView: StatusBarView(model: statusModel))
+            view.translatesAutoresizingMaskIntoConstraints = true
+            view.sizingOptions = [.intrinsicContentSize]
+            statusItem.button?.title = ""
+            statusItem.button?.addSubview(view)
+            statusView = view
+            statusItem.menu = statusMenu.menu
+            rebuild()
+            scheduleResize()
+        case .minimal:
+            statusItem.length = NSStatusItem.variableLength
+            statusItem.button?.title = "B"
+            statusItem.menu = minimalMenu()
+        }
+    }
+
+    private func minimalMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let settings = NSMenuItem(
+            title: "Settings…",
+            action: #selector(StatusMenuActions.showSettings(_:)),
+            keyEquivalent: ","
+        )
+        settings.keyEquivalentModifierMask = [.command]
+        settings.target = self
+        menu.addItem(settings)
+
+        let reload = NSMenuItem(
+            title: "Reload Config",
+            action: #selector(StatusMenuActions.reloadConfig(_:)),
+            keyEquivalent: ""
+        )
+        reload.target = self
+        menu.addItem(reload)
+
+        menu.addItem(.separator())
+
+        let quit = NSMenuItem(
+            title: "Quit BobrWM",
+            action: #selector(StatusMenuActions.quit(_:)),
+            keyEquivalent: "q"
+        )
+        quit.keyEquivalentModifierMask = [.command]
+        quit.target = self
+        menu.addItem(quit)
+        return menu
     }
 
     func setSettings(_ settings: BWSettings) {
         settingsModel.setSettings(settings)
+        configureStatusItem(for: MenuBarSetting(rawValue: settings.menu_bar) ?? .full)
     }
 
     func setAppRules(_ rules: [AppRule]) {
@@ -163,6 +232,7 @@ final class MenuBarController: NSObject, StatusMenuActions {
     }
 
     private func resizeStatusItem() {
+        guard let statusView else { return }
         statusView.layoutSubtreeIfNeeded()
 
         let width = statusView.fittingSize.width
@@ -185,7 +255,7 @@ final class MenuBarController: NSObject, StatusMenuActions {
     func retile(_ sender: NSMenuItem) { callbacks.retile() }
     func reloadConfig(_ sender: NSMenuItem) { _ = callbacks.reload_config() }
     func openConfig(_ sender: NSMenuItem) { callbacks.open_config() }
-    func showSettings(_ sender: NSMenuItem) { settingsWindow.show() }
+    func showSettings(_ sender: NSMenuItem) { settingsWindowController().show() }
     func openSpacesSettings(_ sender: NSMenuItem) { SpacesWarning.openSettings() }
 
     // An accessory app is never frontmost, so the panel would open behind
@@ -215,10 +285,15 @@ private func borrowedString(_ pointer: UnsafePointer<CChar>?) -> String? {
 @_cdecl("bw_menubar_init")
 public func menuBarInit(
     _ callbacks: BWMenuBarCallbacks,
-    _ configPath: UnsafePointer<CChar>?
+    _ configPath: UnsafePointer<CChar>?,
+    _ menuBar: UInt8
 ) {
     guard controller == nil else { return }
-    controller = MenuBarController(callbacks: callbacks, configPath: borrowedString(configPath))
+    controller = MenuBarController(
+        callbacks: callbacks,
+        configPath: borrowedString(configPath),
+        menuBar: menuBar
+    )
     DispatchQueue.main.async {
         controller?.showSettingsIfPermissionRequired()
     }
