@@ -28,6 +28,12 @@ pub const IpcCommand = union(enum) {
     bsp_equalize,
     bsp_balance,
     bsp_rotate: i32,
+    niri_consume_window: tiling.niri_layout.HorizontalSide,
+    niri_expel_window: tiling.niri_layout.HorizontalSide,
+    niri_cycle_width: bool,
+    niri_toggle_maximize_column,
+    niri_expand_column,
+    niri_center_column,
     query_windows: QueryFormat,
     query_workspaces: QueryFormat,
     query_displays: QueryFormat,
@@ -58,6 +64,15 @@ pub const IpcCommand = union(enum) {
         if (std.mem.eql(u8, cmd, "toggle-split")) return .toggle_split;
         if (std.mem.eql(u8, cmd, "bsp equalize")) return .bsp_equalize;
         if (std.mem.eql(u8, cmd, "bsp balance")) return .bsp_balance;
+        if (std.mem.eql(u8, cmd, "niri consume-window-left")) return .{ .niri_consume_window = .left };
+        if (std.mem.eql(u8, cmd, "niri consume-window-right")) return .{ .niri_consume_window = .right };
+        if (std.mem.eql(u8, cmd, "niri expel-window-left")) return .{ .niri_expel_window = .left };
+        if (std.mem.eql(u8, cmd, "niri expel-window-right")) return .{ .niri_expel_window = .right };
+        if (std.mem.eql(u8, cmd, "niri cycle-width")) return .{ .niri_cycle_width = true };
+        if (std.mem.eql(u8, cmd, "niri cycle-width-backward")) return .{ .niri_cycle_width = false };
+        if (std.mem.eql(u8, cmd, "niri maximize-column")) return .niri_toggle_maximize_column;
+        if (std.mem.eql(u8, cmd, "niri expand-column")) return .niri_expand_column;
+        if (std.mem.eql(u8, cmd, "niri center-column")) return .niri_center_column;
         if (std.mem.eql(u8, cmd, "query windows")) return .{ .query_windows = .text };
         if (std.mem.eql(u8, cmd, "query windows --json")) return .{ .query_windows = .json };
         if (std.mem.eql(u8, cmd, "query workspaces")) return .{ .query_workspaces = .text };

@@ -70,6 +70,7 @@ pub fn rebuild(transition: *Transition, request: *const LayoutRebuild) void {
                     .root_frame = layout_space.root_frame,
                     .inner_gap = layout_space.inner_gap,
                     .split_ratio = request.split_ratio,
+                    .niri_default_width = request.niri_options.default_column_width,
                 },
             } })) {
                 transition.model.layout = original_layout;

@@ -73,9 +73,11 @@ pub const Config = struct {
     ///
     ///     bobrwm.settings.set{ gaps = { inner = 4, outer = { left = 4, right = 4, top = 4, bottom = 4 } } }
     gaps: Gaps = .{},
-    /// Tiling algorithm: `"bsp"` for binary space partitioning, or `"monocle"`
-    /// to show each window fullscreen.
+    /// Tiling algorithm: `"bsp"` for binary space partitioning, `"monocle"`
+    /// to show each window fullscreen, or `"niri"` for scrollable columns.
     layout: tiling.LayoutKind = .bsp,
+    /// Settings for the `"niri"` scrollable-column layout.
+    niri: NiriConfig = .{},
     /// Axis used when a BSP tile splits. `"auto"` picks the axis from the
     /// target tile's shape, `"horizontal"` always splits left/right, and
     /// `"vertical"` always splits top/bottom.
@@ -298,19 +300,43 @@ pub const Action = enum(u8) {
     /// invalid.
     reload_config = 38,
     /// Grow the focused tiled window by moving its nearest BSP split 5
-    /// percentage points, within the 10–90% split limits. No effect on
-    /// floating or fullscreen windows, monocle layouts, or a workspace with
-    /// one tiled window.
+    /// percentage points, within the 10–90% split limits. In `"niri"` layout,
+    /// widens the focused column by `niri.resize_step`. No effect on floating
+    /// or fullscreen windows, or monocle layouts.
     resize_grow = 39,
     /// Shrink the focused tiled window by moving its nearest BSP split 5
-    /// percentage points. Same limits as `resize_grow`.
+    /// percentage points. In `"niri"` layout, narrows the focused column by
+    /// `niri.resize_step`. Same limits as `resize_grow`.
     resize_shrink = 40,
+    /// In `"niri"` layout, stack the focused window into the column to its left.
+    niri_consume_left = 53,
+    /// In `"niri"` layout, stack the focused window into the column to its right.
+    niri_consume_right = 54,
+    /// In `"niri"` layout, expel the focused window from its stacked column into
+    /// a new column to the left.
+    niri_expel_left = 55,
+    /// In `"niri"` layout, expel the focused window from its stacked column into
+    /// a new column to the right.
+    niri_expel_right = 56,
+    /// In `"niri"` layout, cycle the focused column to the next width preset
+    /// (1/3, 1/2, 2/3).
+    niri_cycle_width = 57,
+    /// In `"niri"` layout, cycle the focused column to the previous width preset.
+    niri_cycle_width_backward = 58,
+    /// In `"niri"` layout, toggle the focused column between full viewport width
+    /// and its previous width.
+    niri_toggle_maximize_column = 59,
+    /// In `"niri"` layout, expand the focused column to fill the remaining
+    /// visible space in the viewport.
+    niri_expand_column = 60,
+    /// In `"niri"` layout, center the focused column in the viewport.
+    niri_center_column = 61,
 
     // Every Action must map 1:1 to an EventKind (hk_ prefixed).
     comptime {
         // stringToEnum builds a StaticStringMap whose pdq sort blows past
         // the default branch quota when the enum has many fields.
-        @setEvalBranchQuota(40_000);
+        @setEvalBranchQuota(100_000);
         const event = @import("event.zig").EventKind;
         for (@typeInfo(Action).@"enum".field_names) |name| {
             // Verify each Action.<name> has a matching EventKind.hk_<name>;
@@ -393,6 +419,55 @@ pub const SwipeConfig = struct {
     enabled: bool = false,
     /// Reverse the swipe direction.
     reverse: bool = false,
+};
+
+/// Scrollable-column tiling settings used when `layout = "niri"`.
+pub const NiriConfig = struct {
+    /// Default width of a new column as a fraction of the viewport width
+    /// (0.15 through 1.0).
+    default_column_width: f64 = 0.5,
+    /// When to center the focused column in the viewport: `"never"` scrolls
+    /// only as far as needed, `"always"` keeps the focused column centered,
+    /// and `"on_overflow"` centers only when the previous and new columns do
+    /// not fit side by side.
+    center_focused_column: tiling.niri_layout.CenterFocusedColumn = .never,
+    /// Center a lone column on the workspace even when `center_focused_column`
+    /// is `"never"`.
+    always_center_single_column: bool = false,
+    /// Expand a lone column on the workspace to fill the full viewport width.
+    single_window_full_width: bool = false,
+    /// Wrap horizontal focus from the last column back to the first and vice
+    /// versa.
+    infinite_loop: bool = false,
+    /// Keep the ends of the column strip flush with the viewport edges instead
+    /// of scrolling into empty space (ignored when `center_focused_column` is
+    /// `"always"`).
+    keep_strip_ends_on_screen: bool = true,
+    /// Fraction of the viewport width reserved at the left and right edges so
+    /// adjacent off-screen columns peek into view (0.0 through 0.1).
+    edge_peek: f64 = 0.0,
+    /// Fraction of the viewport width added or subtracted by `resize_grow` and
+    /// `resize_shrink` in `"niri"` layout.
+    resize_step: f64 = 0.05,
+    /// Spring stiffness for smooth Niri strip scrolling. Higher values snap
+    /// faster.
+    spring_stiffness: f64 = 800.0,
+    /// Spring damping ratio for smooth Niri strip scrolling. `1.0` is
+    /// critically damped (no bounce); lower values bounce slightly.
+    spring_damping_ratio: f64 = 1.0,
+
+    pub fn toLayoutOptions(self: NiriConfig) tiling.niri_layout.LayoutOptions {
+        return .{
+            .default_column_width = tiling.niri_layout.clampProportion(self.default_column_width),
+            .center_focused_column = self.center_focused_column,
+            .always_center_single_column = self.always_center_single_column,
+            .single_window_full_width = self.single_window_full_width,
+            .infinite_loop = self.infinite_loop,
+            .keep_strip_ends_on_screen = self.keep_strip_ends_on_screen,
+            .edge_peek = std.math.clamp(self.edge_peek, 0.0, 0.1),
+            .resize_step = std.math.clamp(self.resize_step, 0.01, 0.5),
+        };
+    }
 };
 
 /// Inactive-window dimming via owned black overlay panels. When enabled, every

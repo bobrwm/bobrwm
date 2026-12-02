@@ -27,12 +27,21 @@ pub fn reduceFocusDirection(
     command: @FieldType(Event, "focus_direction"),
 ) void {
     const action = resolveActionWindow(transition.model, command.window_id) orelse return;
-    const target_window_id = windowInDirection(transition.model, action, command.direction) orelse
-        transition.model.layout.cycleFocus(
+    const is_niri = transition.model.layout.layoutKind(action.space.key) == .niri;
+    const target_window_id = if (is_niri)
+        transition.model.layout.niriNeighborInDirection(
             action.space.key,
             action.leader.window_id,
-            command.direction == .right or command.direction == .down,
-        ) orelse return;
+            toNiriDirection(command.direction),
+            transition.model.niri_options.infinite_loop,
+        ) orelse return
+    else
+        windowInDirection(transition.model, action, command.direction) orelse
+            transition.model.layout.cycleFocus(
+                action.space.key,
+                action.leader.window_id,
+                command.direction == .right or command.direction == .down,
+            ) orelse return;
     const target = transition.model.window(target_window_id) orelse return;
     const leader = transition.model.window(target.tab_leader_window_id) orelse return;
     if (!leader.space_key.eql(action.space.key)) return;
@@ -47,6 +56,9 @@ pub fn reduceFocusDirection(
         .space_key = action.space.key,
         .window_id = leader.window_id,
     } });
+    if (is_niri) {
+        workspace_reducer.reduceRetileDisplayRequested(transition.model, action.space.display_id);
+    }
     transition.addEffect(.{ .focus_window = .{
         .window_id = active.window_id,
         .process_id = active.process_id,
@@ -58,8 +70,17 @@ pub fn reduceSwapDirection(
     command: @FieldType(Event, "swap_direction"),
 ) void {
     const action = resolveActionWindow(transition.model, command.window_id) orelse return;
-    const target_window_id = windowInDirection(transition.model, action, command.direction) orelse return;
     if (!transition.model.layout.contains(action.space.key, action.leader.window_id)) return;
+    if (transition.model.layout.layoutKind(action.space.key) == .niri) {
+        if (!layout_reducer.applyEvent(transition, .{ .niri_move_direction = .{
+            .space_key = action.space.key,
+            .window_id = action.leader.window_id,
+            .direction = toNiriDirection(command.direction),
+        } })) return;
+        workspace_reducer.reduceRetileDisplayRequested(transition.model, action.space.display_id);
+        return;
+    }
+    const target_window_id = windowInDirection(transition.model, action, command.direction) orelse return;
     if (!transition.model.layout.contains(action.space.key, target_window_id)) return;
     if (!layout_reducer.applyEvent(transition, .{ .swap_window_ids = .{
         .space_key = action.space.key,
@@ -73,6 +94,15 @@ pub fn reduceSwapDirection(
         .second_window_id = target_window_id,
         .direction = command.direction,
     } });
+}
+
+fn toNiriDirection(direction: FocusDirection) @import("../../tiling.zig").niri_layout.Direction {
+    return switch (direction) {
+        .left => .left,
+        .right => .right,
+        .up => .up,
+        .down => .down,
+    };
 }
 
 pub fn reduceWindowModeCommand(

@@ -494,6 +494,32 @@ pub fn build(b: *std.Build) !void {
 
     const run_tiling_tests = b.addRunArtifact(tiling_tests);
 
+    const niri_layout_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/niri_layout.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const niri_layout_tests = b.addTest(.{
+        .name = "niri-layout-tests",
+        .root_module = niri_layout_test_mod,
+    });
+
+    const run_niri_layout_tests = b.addRunArtifact(niri_layout_tests);
+
+    const niri_scroll_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/niri_scroll.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const niri_scroll_tests = b.addTest(.{
+        .name = "niri-scroll-tests",
+        .root_module = niri_scroll_test_mod,
+    });
+
+    const run_niri_scroll_tests = b.addRunArtifact(niri_scroll_tests);
+
     const state_test_mod = b.createModule(.{
         .root_source_file = b.path("src/state.zig"),
         .target = target,
@@ -869,6 +895,8 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&run_geometry_tests.step);
     test_step.dependOn(&run_tabgroup_tests.step);
     test_step.dependOn(&run_tiling_tests.step);
+    test_step.dependOn(&run_niri_layout_tests.step);
+    test_step.dependOn(&run_niri_scroll_tests.step);
     test_step.dependOn(&run_state_tests.step);
     test_step.dependOn(&run_statusbar_tests.step);
     test_step.dependOn(&run_dim_tests.step);

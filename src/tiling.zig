@@ -4,6 +4,7 @@ const Self = @This();
 
 const std = @import("std");
 const build_config = @import("build_config.zig");
+pub const niri_layout = @import("niri_layout.zig");
 const space_mod = @import("space.zig");
 const window_mod = @import("window.zig");
 
@@ -28,6 +29,7 @@ pub const InsertOptions = struct {
     root_frame: ?Frame = null,
     inner_gap: f64 = 0,
     split_ratio: f64 = 0.5,
+    niri_default_width: f64 = 0.5,
 };
 
 pub const LayoutEntry = struct {
@@ -35,7 +37,7 @@ pub const LayoutEntry = struct {
     frame: Frame,
 };
 
-pub const LayoutKind = enum { bsp, monocle };
+pub const LayoutKind = enum { bsp, monocle, niri };
 
 pub const Event = union(enum) {
     clear,
@@ -79,6 +81,52 @@ pub const Event = union(enum) {
     equalize: struct { space_key: SpaceKey, ratio: f64 },
     balance: SpaceKey,
     rotate: struct { space_key: SpaceKey, degrees: i32 },
+    niri_consume: struct {
+        space_key: SpaceKey,
+        window_id: WindowId,
+        side: niri_layout.HorizontalSide,
+    },
+    niri_expel: struct {
+        space_key: SpaceKey,
+        window_id: WindowId,
+        side: niri_layout.HorizontalSide,
+        default_width: f64,
+    },
+    niri_cycle_width: struct {
+        space_key: SpaceKey,
+        window_id: WindowId,
+        presets: [niri_layout.max_width_presets]f64,
+        preset_count: u8,
+        forward: bool,
+    },
+    niri_toggle_maximize_column: struct {
+        space_key: SpaceKey,
+        window_id: WindowId,
+    },
+    niri_expand_column: struct {
+        space_key: SpaceKey,
+        window_id: WindowId,
+        viewport_width: f64,
+        inner_gap: f64,
+        options: niri_layout.LayoutOptions,
+    },
+    niri_center_column: struct {
+        space_key: SpaceKey,
+        viewport_width: f64,
+        inner_gap: f64,
+        options: niri_layout.LayoutOptions,
+    },
+    niri_move_direction: struct {
+        space_key: SpaceKey,
+        window_id: WindowId,
+        direction: niri_layout.Direction,
+    },
+    niri_settle_camera: struct {
+        space_key: SpaceKey,
+        viewport_width: f64,
+        inner_gap: f64,
+        options: niri_layout.LayoutOptions,
+    },
 };
 
 pub const RejectionReason = enum {
@@ -132,6 +180,7 @@ layout_count: u8 = 0,
 nodes: [max_nodes]Node = undefined,
 node_occupied: [max_nodes]bool = @splat(false),
 node_count: u16 = 0,
+niri: niri_layout.Store = .{},
 
 /// Apply `event` to `model` in place and return a rejection, if any. Only
 /// insert, move and swap can fail partway, so only they snapshot the 50 KiB
@@ -165,6 +214,7 @@ pub fn reduce(model: *Self, event: Event) ?Effect {
             for (model.layouts[0..model.layout_count]) |*slot| {
                 if (slot.space_key.eql(replacement.source_key)) slot.space_key = replacement.target_key;
             }
+            model.niri.rekeySpace(replacement.source_key, replacement.target_key);
         },
         .set_active => |active| model.setActive(active.space_key, active.window_id),
         .replace_window_id => |replacement| {
@@ -189,6 +239,35 @@ pub fn reduce(model: *Self, event: Event) ?Effect {
         .equalize => |operation| model.equalize(operation.space_key, operation.ratio),
         .balance => |space_key| model.balance(space_key),
         .rotate => |operation| model.rotate(operation.space_key, operation.degrees),
+        .niri_consume => |op| {
+            _ = model.niri.consumeWindow(op.space_key, op.window_id, op.side);
+        },
+        .niri_expel => |op| {
+            const original = model.*;
+            _ = model.niri.expelWindow(op.space_key, op.window_id, op.side, op.default_width) catch |err| {
+                model.* = original;
+                return rejectionEffect(op.space_key, op.window_id, err);
+            };
+        },
+        .niri_cycle_width => |op| {
+            const count = @min(op.preset_count, niri_layout.max_width_presets);
+            _ = model.niri.cycleColumnWidth(op.space_key, op.window_id, op.presets[0..count], op.forward);
+        },
+        .niri_toggle_maximize_column => |op| {
+            _ = model.niri.toggleMaximizeColumn(op.space_key, op.window_id);
+        },
+        .niri_expand_column => |op| {
+            _ = model.niri.expandColumnToAvailable(op.space_key, op.window_id, op.viewport_width, op.inner_gap, op.options);
+        },
+        .niri_center_column => |op| {
+            _ = model.niri.centerActiveColumn(op.space_key, op.viewport_width, op.inner_gap, op.options);
+        },
+        .niri_move_direction => |op| {
+            _ = model.niri.moveInDirection(op.space_key, op.window_id, op.direction);
+        },
+        .niri_settle_camera => |op| {
+            _ = model.niri.settleCamera(op.space_key, op.viewport_width, op.inner_gap, op.options);
+        },
     }
     model.assertValid();
     return null;
@@ -201,6 +280,7 @@ pub fn layoutKind(self: *const Self, space_key: SpaceKey) ?LayoutKind {
 
 pub fn contains(self: *const Self, space_key: SpaceKey, window_id: WindowId) bool {
     const state = self.layoutState(space_key) orelse return false;
+    if (state.kind == .niri) return self.niri.contains(space_key, window_id);
     return self.findWindowNode(state, window_id) != null;
 }
 
@@ -211,22 +291,79 @@ pub fn windowCount(self: *const Self, space_key: SpaceKey) usize {
 
 pub fn firstWid(self: *const Self, space_key: SpaceKey) ?WindowId {
     const state = self.layoutState(space_key) orelse return null;
+    if (state.kind == .niri) return self.niri.firstWid(space_key);
     const root = state.root orelse return null;
     const node_id = switch (state.kind) {
         .bsp => self.firstLeaf(root),
         .monocle => root,
+        .niri => unreachable,
     };
     return self.nodes[node_id].leaf.window_id;
 }
 
 pub fn lastWid(self: *const Self, space_key: SpaceKey) ?WindowId {
     const state = self.layoutState(space_key) orelse return null;
+    if (state.kind == .niri) return self.niri.lastWid(space_key);
     const root = state.root orelse return null;
     const node_id = switch (state.kind) {
         .bsp => self.lastLeaf(root),
         .monocle => state.tail orelse root,
+        .niri => unreachable,
     };
     return self.nodes[node_id].leaf.window_id;
+}
+
+pub fn niriNeighborInDirection(
+    self: *const Self,
+    space_key: SpaceKey,
+    from_wid: ?WindowId,
+    direction: niri_layout.Direction,
+    infinite_loop: bool,
+) ?WindowId {
+    const state = self.layoutState(space_key) orelse return null;
+    if (state.kind != .niri) return null;
+    return self.niri.neighborInDirection(space_key, from_wid, direction, infinite_loop);
+}
+
+pub fn niriTargetCameraX(
+    self: *const Self,
+    space_key: SpaceKey,
+    viewport_width: f64,
+    inner_gap: f64,
+    options: niri_layout.LayoutOptions,
+) ?f64 {
+    const state = self.layoutState(space_key) orelse return null;
+    if (state.kind != .niri) return null;
+    return self.niri.targetCameraX(space_key, viewport_width, inner_gap, options);
+}
+
+pub fn computeNiriLayout(
+    self: *const Self,
+    space_key: SpaceKey,
+    viewport: Frame,
+    inner_gap: f64,
+    options: niri_layout.LayoutOptions,
+    other_displays: []const Frame,
+    output: *std.ArrayList(niri_layout.ProjectedEntry),
+) void {
+    const state = self.layoutState(space_key) orelse return;
+    if (state.kind != .niri) return;
+    self.niri.computeLayout(space_key, viewport, inner_gap, options, other_displays, output);
+}
+
+pub fn projectNiriAtCameraX(
+    self: *const Self,
+    space_key: SpaceKey,
+    viewport: Frame,
+    inner_gap: f64,
+    options: niri_layout.LayoutOptions,
+    camera_x: f64,
+    other_displays: []const Frame,
+    output: *std.ArrayList(niri_layout.ProjectedEntry),
+) void {
+    const state = self.layoutState(space_key) orelse return;
+    if (state.kind != .niri) return;
+    self.niri.projectAtCameraX(space_key, viewport, inner_gap, options, camera_x, other_displays, output);
 }
 
 pub fn cycleFocus(self: *const Self, space_key: SpaceKey, window_id: WindowId, forward: bool) ?WindowId {
@@ -254,15 +391,26 @@ pub fn computeLayout(
 ) void {
     const state = self.layoutState(space_key) orelse return;
     std.debug.assert(output.capacity - output.items.len >= state.window_count);
-    const root = state.root orelse return;
     switch (state.kind) {
-        .bsp => self.applyBsp(root, frame, inner_gap, output),
+        .bsp => {
+            const root = state.root orelse return;
+            self.applyBsp(root, frame, inner_gap, output);
+        },
         .monocle => {
+            const root = state.root orelse return;
             var node_id: ?NodeId = root;
             while (node_id) |current| {
                 const leaf = self.nodes[current].leaf;
                 output.appendAssumeCapacity(.{ .wid = leaf.window_id, .frame = frame });
                 node_id = leaf.next;
+            }
+        },
+        .niri => {
+            var buf: [max_windows]niri_layout.ProjectedEntry = undefined;
+            var projected: std.ArrayList(niri_layout.ProjectedEntry) = .initBuffer(&buf);
+            self.niri.computeLayout(space_key, frame, inner_gap, .{}, &.{}, &projected);
+            for (projected.items) |entry| {
+                output.appendAssumeCapacity(.{ .wid = entry.wid, .frame = entry.frame });
             }
         },
     }
@@ -326,6 +474,10 @@ fn verify(self: *const Self) void {
                 std.debug.assert(count == state.window_count);
                 reachable_count += count;
             },
+            .niri => {
+                std.debug.assert(state.root == null and state.tail == null);
+                std.debug.assert(self.niri.windowCount(slot.space_key) == state.window_count);
+            },
         }
     }
 
@@ -347,6 +499,7 @@ fn insert(self: *Self, space_key: SpaceKey, kind: LayoutKind, window_id: WindowI
     switch (kind) {
         .bsp => try self.insertBsp(&slot.state.?, window_id, options),
         .monocle => try self.insertMonocle(&slot.state.?, window_id),
+        .niri => try self.niri.insertWindow(space_key, window_id, options.anchor_wid, options.niri_default_width),
     }
     slot.state.?.window_count += 1;
 }
@@ -357,6 +510,7 @@ fn remove(self: *Self, space_key: SpaceKey, window_id: WindowId) void {
     const removed = switch (state.kind) {
         .bsp => self.removeBsp(state, window_id),
         .monocle => self.removeMonocle(state, window_id),
+        .niri => self.niri.removeWindow(space_key, window_id),
     };
     if (!removed) return;
     state.window_count -= 1;
@@ -380,6 +534,10 @@ fn moveWindow(
 
 fn setActive(self: *Self, space_key: SpaceKey, window_id: WindowId) void {
     const state = self.layoutStateMut(space_key) orelse return;
+    if (state.kind == .niri) {
+        _ = self.niri.setActive(space_key, window_id);
+        return;
+    }
     if (state.kind != .monocle or state.root == null) return;
     const node_id = self.findWindowNode(state, window_id) orelse return;
     if (node_id == state.root.?) return;
@@ -397,6 +555,7 @@ fn setActive(self: *Self, space_key: SpaceKey, window_id: WindowId) void {
 fn replaceWindowId(self: *Self, space_key: SpaceKey, old_window_id: WindowId, new_window_id: WindowId) bool {
     if (old_window_id == new_window_id) return false;
     const state = self.layoutState(space_key) orelse return false;
+    if (state.kind == .niri) return self.niri.replaceWindowId(space_key, old_window_id, new_window_id);
     if (self.findWindowNode(state, new_window_id) != null) return false;
     const node_id = self.findWindowNode(state, old_window_id) orelse return false;
     self.nodes[node_id].leaf.window_id = new_window_id;
@@ -406,6 +565,7 @@ fn replaceWindowId(self: *Self, space_key: SpaceKey, old_window_id: WindowId, ne
 fn swapWindowIds(self: *Self, space_key: SpaceKey, first_window_id: WindowId, second_window_id: WindowId) bool {
     if (first_window_id == second_window_id) return false;
     const state = self.layoutState(space_key) orelse return false;
+    if (state.kind == .niri) return self.niri.swapWindowIds(space_key, first_window_id, second_window_id);
     const first = self.findWindowNode(state, first_window_id) orelse return false;
     const second = self.findWindowNode(state, second_window_id) orelse return false;
     self.nodes[first].leaf.window_id = second_window_id;
@@ -431,6 +591,10 @@ fn setParentRatio(self: *Self, space_key: SpaceKey, window_id: WindowId, ratio: 
 
 fn resizeWindow(self: *Self, space_key: SpaceKey, window_id: WindowId, delta: f64) void {
     const state = self.layoutState(space_key) orelse return;
+    if (state.kind == .niri) {
+        _ = self.niri.resizeColumn(space_key, window_id, delta);
+        return;
+    }
     if (state.kind != .bsp) return;
     const split_id = self.findParentSplit(state.root orelse return, window_id) orelse return;
     const split = &self.nodes[split_id].split;
@@ -700,12 +864,17 @@ fn findWindowNode(self: *const Self, state: *const LayoutState, window_id: Windo
             }
             break :blk null;
         },
+        .niri => null,
     };
 }
 
 fn containsWindow(self: *const Self, window_id: WindowId) bool {
     for (self.layouts[0..self.layout_count]) |*slot| {
         const state = if (slot.state) |*value| value else continue;
+        if (state.kind == .niri) {
+            if (self.niri.contains(slot.space_key, window_id)) return true;
+            continue;
+        }
         if (self.findWindowNode(state, window_id) != null) return true;
     }
     return false;
@@ -1046,8 +1215,8 @@ fn toggleDirection(direction: Direction) Direction {
 
 fn rejectionEffect(space_key: SpaceKey, window_id: ?WindowId, err: anyerror) Effect {
     const reason: RejectionReason = switch (err) {
-        error.LayoutCatalogFull => .layout_catalog_full,
-        error.NodeCatalogFull => .node_catalog_full,
+        error.LayoutCatalogFull, error.SpaceCatalogFull => .layout_catalog_full,
+        error.NodeCatalogFull, error.ColumnCatalogFull, error.WindowCatalogFull => .node_catalog_full,
         error.LayoutKindMismatch => .layout_kind_mismatch,
         error.WindowAlreadyManaged => .window_already_managed,
         error.WindowMissing => .window_missing,

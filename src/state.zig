@@ -280,6 +280,7 @@ pub fn reduce(model: *Model, event: Event) Transition {
             transition.model.layout_kind = configuration.kind;
             transition.model.layout_insert_child = configuration.insert_child;
             transition.model.layout_split_ratio = configuration.split_ratio;
+            transition.model.niri_options = configuration.niri_options;
         },
         .observe_display_layouts => |display_layouts| transition.model.display_layouts = display_layouts.*,
         .toggle_split_mode => transition.model.bsp_split_mode = switch (transition.model.bsp_split_mode) {

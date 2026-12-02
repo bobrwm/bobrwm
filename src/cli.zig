@@ -237,6 +237,17 @@ const help_text =
     \\  bsp balance               Balance the BSP tree
     \\  bsp rotate <degrees>      Rotate layout (90, 180, 270)
     \\
+    \\Niri Layout Commands (IPC):
+    \\  niri consume-window-left   Stack focused window into the left column
+    \\  niri consume-window-right  Stack focused window into the right column
+    \\  niri expel-window-left     Move focused window into a new left column
+    \\  niri expel-window-right    Move focused window into a new right column
+    \\  niri cycle-width           Cycle focused column to next width preset
+    \\  niri cycle-width-backward  Cycle focused column to previous width preset
+    \\  niri maximize-column       Toggle full viewport width for focused column
+    \\  niri expand-column         Expand focused column to fill available width
+    \\  niri center-column         Center the focused column in the viewport
+    \\
     \\Query Commands (IPC):
     \\  query windows [--json]    List windows on the active workspace
     \\  query workspaces [--json] List all workspaces

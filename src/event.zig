@@ -54,6 +54,15 @@ pub const EventKind = enum(u8) {
     hk_reload_config = 38,
     hk_resize_grow = 39,
     hk_resize_shrink = 40,
+    hk_niri_consume_left = 53,
+    hk_niri_consume_right = 54,
+    hk_niri_expel_left = 55,
+    hk_niri_expel_right = 56,
+    hk_niri_cycle_width = 57,
+    hk_niri_cycle_width_backward = 58,
+    hk_niri_toggle_maximize_column = 59,
+    hk_niri_expand_column = 60,
+    hk_niri_center_column = 61,
 };
 
 pub const Event = extern struct {

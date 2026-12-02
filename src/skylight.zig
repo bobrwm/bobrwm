@@ -87,6 +87,12 @@ pub const TransactionOps = struct {
     transactionOrderWindow: TransactionOrderWindowFn,
 };
 
+pub const WindowMove = struct {
+    wid: u32,
+    x: f64,
+    y: f64,
+};
+
 pub const SkyLight = struct {
     mainConnectionID: *const fn () callconv(.c) c_int,
     getWindowBounds: *const fn (c_int, u32, *CGRect) callconv(.c) c_int,
@@ -247,6 +253,26 @@ pub const SkyLight = struct {
             .transactionMoveWindow = self.transactionMoveWindow orelse return null,
             .transactionOrderWindow = self.transactionOrderWindow orelse return null,
         };
+    }
+
+    /// Move all windows in `moves` in a single atomic WindowServer
+    /// `SLSTransaction` (`SLSTransactionMoveWindowWithGroup`), eliminating
+    /// per-app AX IPC and inter-column tearing during 120Hz Niri scrolling.
+    /// Returns false if `SLSTransaction` symbols are unavailable.
+    pub fn batchMoveWindows(self: *const SkyLight, moves: []const WindowMove) bool {
+        if (moves.len == 0) return true;
+        const create = self.transactionCreate orelse return false;
+        const move = self.transactionMoveWindow orelse return false;
+        const commit = self.transactionCommit orelse return false;
+
+        const tx = create(self.mainConnectionID()) orelse return false;
+        defer c.CFRelease(tx);
+
+        for (moves) |item| {
+            move(tx, item.wid, .{ .x = item.x, .y = item.y });
+        }
+        commit(tx, 0);
+        return true;
     }
 
     /// Return the frontmost WindowServer window at a global screen point.

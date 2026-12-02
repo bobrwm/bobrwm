@@ -80,8 +80,15 @@ struct WorkspaceRuntimeState {
 enum LayoutSetting: UInt8, CaseIterable, Identifiable {
     case bsp
     case monocle
+    case niri
     var id: Self { self }
-    var title: String { self == .bsp ? "BSP" : "Monocle" }
+    var title: String {
+        switch self {
+        case .bsp: "BSP"
+        case .monocle: "Monocle"
+        case .niri: "Niri"
+        }
+    }
 }
 
 enum SplitSetting: UInt8, CaseIterable, Identifiable {
@@ -854,14 +861,18 @@ private struct TilingPane: View {
     }
 
     private var layoutFooter: String {
-        guard settings.layout == .bsp else {
+        switch settings.layout {
+        case .monocle:
             return "Monocle shows one window at a time. Split options apply to the BSP layout."
-        }
-        return switch settings.insertionPoint {
-        case .focused: "New windows split the focused window."
-        case .first: "New windows split the first window in the layout."
-        case .last: "New windows split the last window in the layout."
-        case .minimumDepth: "New windows split the largest window, keeping the layout balanced."
+        case .niri:
+            return "Niri arranges windows in a scrollable strip of columns. Split options apply to the BSP layout."
+        case .bsp:
+            return switch settings.insertionPoint {
+            case .focused: "New windows split the focused window."
+            case .first: "New windows split the first window in the layout."
+            case .last: "New windows split the last window in the layout."
+            case .minimumDepth: "New windows split the largest window, keeping the layout balanced."
+            }
         }
     }
 }

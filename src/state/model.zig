@@ -816,6 +816,7 @@ pub const LayoutRebuild = struct {
     insert_child: tiling_mod.InsertChild,
     insert_point: tiling_mod.InsertionPointPolicy,
     split_ratio: f64,
+    niri_options: tiling_mod.niri_layout.LayoutOptions = .{},
     spaces: [tiling_mod.max_layouts]LayoutSpaceFrame = undefined,
     space_count: u8 = 0,
 
@@ -946,6 +947,7 @@ pub const Model = struct {
     layout_kind: tiling_mod.LayoutKind = .bsp,
     layout_insert_child: tiling_mod.InsertChild = .second,
     layout_split_ratio: f64 = 0.5,
+    niri_options: tiling_mod.niri_layout.LayoutOptions = .{},
     display_layouts: DisplayLayouts = .{},
     pointer_drag: PointerDragState = .{},
     drag_preview: DragPreviewState = .{},
@@ -1169,6 +1171,7 @@ pub const Model = struct {
                 .root_frame = if (display) |value| value.content_frame else null,
                 .inner_gap = if (display) |value| value.inner_gap else 0,
                 .split_ratio = self.layout_split_ratio,
+                .niri_default_width = self.niri_options.default_column_width,
             },
         };
     }
@@ -1423,6 +1426,7 @@ pub const Event = union(enum) {
         kind: tiling_mod.LayoutKind,
         insert_child: tiling_mod.InsertChild,
         split_ratio: f64,
+        niri_options: tiling_mod.niri_layout.LayoutOptions = .{},
     },
     observe_display_layouts: *const DisplayLayouts,
     toggle_split_mode,

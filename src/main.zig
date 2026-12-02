@@ -27,6 +27,7 @@ const osutil = @import("osutil.zig");
 const loginitem = @import("loginitem.zig");
 const objc_classes = @import("objc_classes.zig");
 const animation_mod = @import("animation.zig");
+const niri_scroll = @import("niri_scroll.zig");
 const display_link = @import("display_link.zig");
 const ax_mod = @import("ax.zig");
 const app_queue = @import("app_queue.zig");
@@ -1462,6 +1463,8 @@ var g_config_watcher: config_watch.Watcher = .{};
 var g_settings_watcher: config_watch.Watcher = .{};
 var g_module_watchers: config_watch.WatcherSet = .{};
 var g_layout_entries: std.ArrayList(tiling.LayoutEntry) = .empty;
+var g_niri_entries: std.ArrayList(tiling.niri_layout.ProjectedEntry) = .empty;
+var g_niri_scroll: niri_scroll.ScrollAnimator = .{};
 var g_event_drain_active = false;
 // Consecutive adoption answers share CG membership until another event or a
 // native move can change it. Bounds are read only for off-screen slot candidates.
@@ -2083,19 +2086,30 @@ fn signalWaker() void {
 fn animationFrame(display_id: u32, anchor_ns: i128, target_ns: i128) void {
     const animating_before = g_animator.active().len;
     g_animator.tick(display_id, anchor_ns, target_ns);
+    const niri_tick = g_niri_scroll.tick(display_id, anchor_ns, target_ns);
+    if (niri_tick) |tick_res| {
+        applyNiriScrollTick(display_id, tick_res);
+    }
     if (dim.enabled) {
         // A finished animation needs a full snapshot to land on the final frame.
-        if (g_animator.active().len < animating_before) pushDimSnapshot() else followAnimationsWithDim();
+        if (g_animator.active().len < animating_before or (niri_tick != null and niri_tick.?.settled)) {
+            pushDimSnapshot();
+        } else if (g_animator.active().len > 0 or niri_tick != null) {
+            followAnimationsWithDim();
+        }
     }
-    if (!g_animator.isAnimatingOnDisplay(display_id)) display_link.pause(display_id);
+    if (!g_animator.isAnimatingOnDisplay(display_id) and !g_niri_scroll.isAnimatingOnDisplay(display_id)) {
+        display_link.pause(display_id);
+    }
 }
 
 fn ensureAnimationFrames(display_id: u32) void {
-    if (!g_animator.isAnimatingOnDisplay(display_id)) return;
+    if (!g_animator.isAnimatingOnDisplay(display_id) and !g_niri_scroll.isAnimatingOnDisplay(display_id)) return;
     if (display_link.start(display_id)) return;
     // Without frames the animations would never finish, and in-flight windows
     // ignore their own move events. Place each one at its final frame now.
     g_animator.finishOnDisplay(display_id);
+    g_niri_scroll.cancelDisplay(display_id);
     if (dim.enabled) pushDimSnapshot();
 }
 
@@ -2143,6 +2157,7 @@ fn rebuildTilingStatesForConfig() void {
         .insert_child = g_config.new_window_split,
         .insert_point = g_state.bsp_insert_point,
         .split_ratio = g_config.bsp_split_ratio,
+        .niri_options = g_config.niri.toLayoutOptions(),
     };
     for (g_state.spaces.spaces[0..g_state.spaces.space_count]) |ws| {
         if (!rebuild.addSpace(ws.key, displayContentFrame(ws.display_id), displayInnerGap(ws.display_id))) {
@@ -2174,9 +2189,15 @@ fn applyReloadedConfig(next: ConfigRuntime) void {
         .kind = g_config.layout,
         .insert_child = g_config.new_window_split,
         .split_ratio = g_config.bsp_split_ratio,
+        .niri_options = g_config.niri.toLayoutOptions(),
     } });
     g_animator.finishAll();
+    g_niri_scroll.finishAll();
     g_animator.init(g_config.animation);
+    g_niri_scroll.setParams(.{
+        .stiffness = g_config.niri.spring_stiffness,
+        .damping_ratio = g_config.niri.spring_damping_ratio,
+    });
     if (g_config.animation.enabled) warmDisplayLinks() else display_link.invalidateAll();
     dim.configure(g_config.dimmed_inactive);
     loginitem.reconcile(g_config.start_at_login);
@@ -2920,9 +2941,14 @@ fn startCore(config_path_arg: ?[]const u8) !void {
         .kind = g_config.layout,
         .insert_child = g_config.new_window_split,
         .split_ratio = g_config.bsp_split_ratio,
+        .niri_options = g_config.niri.toLayoutOptions(),
     } });
     g_config.applyKeybinds(&g_config_runtime.?.keybind_table);
     g_animator.init(g_config.animation);
+    g_niri_scroll.setParams(.{
+        .stiffness = g_config.niri.spring_stiffness,
+        .damping_ratio = g_config.niri.spring_damping_ratio,
+    });
     display_link.init(animationFrame);
 
     // Inactive-window dimming via SkyLight (SLSSetWindowListBrightness).
@@ -3089,6 +3115,7 @@ fn stopCore() void {
     display_link.invalidateAll();
     if (coreReached(.layout)) {
         g_animator.finishAll();
+        g_niri_scroll.finishAll();
     }
     // Stop and drain every background producer before releasing g_waker_source
     // so no in-flight callback can signal a freed CFRunLoopSourceRef.
@@ -3110,6 +3137,7 @@ fn stopCore() void {
     }
     if (coreReached(.layout)) {
         g_layout_entries.deinit(g_allocator);
+        g_niri_entries.deinit(g_allocator);
     }
     if (coreReached(.config)) {
         g_config_runtime.?.deinit();
@@ -3872,6 +3900,7 @@ fn handleEvent(ev: *const event_mod.Event) void {
             // strand its animations mid-flight. Land them; the reconfigure
             // retile animates from the final frames.
             g_animator.finishAll();
+            g_niri_scroll.finishAll();
             display_link.invalidateAll();
             const at_ms = nativeStateNowMs();
             dispatchStateEvent(.{ .display_changed = .{
@@ -3991,6 +4020,9 @@ fn handleEvent(ev: *const event_mod.Event) void {
             // frame with a mid-flight position and, for fullscreen windows,
             // trigger a full retile per tick.
             if (g_animator.isAnimatingWindow(ev.wid)) return;
+            if (managedWindowSpace(ev.wid)) |ws_ref| {
+                if (g_niri_scroll.isAnimatingOnDisplay(ws_ref.display_id)) return;
+            }
 
             if (inWorkspaceTransition() and g_state.pointer_drag.active_window_id != ev.wid) {
                 if (ev.kind == .window_resized) {
@@ -4039,11 +4071,77 @@ fn handleEvent(ev: *const event_mod.Event) void {
         .hk_swap_down => swapDirection(.down),
         .hk_resize_grow, .hk_resize_shrink => {
             const ctx = focusedLayoutContext() orelse return;
-            if (ctx.layout_kind != .bsp) return;
+            const step: f64 = switch (ctx.layout_kind) {
+                .bsp => 0.05,
+                .niri => g_config.niri.toLayoutOptions().resize_step,
+                .monocle => return,
+            };
             dispatchLayoutCommand(.{ .resize_window = .{
                 .space_key = ctx.workspace.key,
                 .window_id = g_state.windowTabLeader(ctx.focused_wid),
-                .delta = if (ev.kind == .hk_resize_grow) 0.05 else -0.05,
+                .delta = if (ev.kind == .hk_resize_grow) step else -step,
+            } }, ctx.workspace.display_id);
+        },
+        .hk_niri_consume_left, .hk_niri_consume_right => {
+            const ctx = focusedLayoutContext() orelse return;
+            if (ctx.layout_kind != .niri) return;
+            dispatchLayoutCommand(.{ .niri_consume = .{
+                .space_key = ctx.workspace.key,
+                .window_id = g_state.windowTabLeader(ctx.focused_wid),
+                .side = if (ev.kind == .hk_niri_consume_left) .left else .right,
+            } }, ctx.workspace.display_id);
+        },
+        .hk_niri_expel_left, .hk_niri_expel_right => {
+            const ctx = focusedLayoutContext() orelse return;
+            if (ctx.layout_kind != .niri) return;
+            dispatchLayoutCommand(.{ .niri_expel = .{
+                .space_key = ctx.workspace.key,
+                .window_id = g_state.windowTabLeader(ctx.focused_wid),
+                .side = if (ev.kind == .hk_niri_expel_left) .left else .right,
+                .default_width = g_config.niri.default_column_width,
+            } }, ctx.workspace.display_id);
+        },
+        .hk_niri_cycle_width, .hk_niri_cycle_width_backward => {
+            const ctx = focusedLayoutContext() orelse return;
+            if (ctx.layout_kind != .niri) return;
+            const niri_opts = g_config.niri.toLayoutOptions();
+            dispatchLayoutCommand(.{ .niri_cycle_width = .{
+                .space_key = ctx.workspace.key,
+                .window_id = g_state.windowTabLeader(ctx.focused_wid),
+                .presets = niri_opts.width_presets,
+                .preset_count = niri_opts.width_preset_count,
+                .forward = ev.kind == .hk_niri_cycle_width,
+            } }, ctx.workspace.display_id);
+        },
+        .hk_niri_toggle_maximize_column => {
+            const ctx = focusedLayoutContext() orelse return;
+            if (ctx.layout_kind != .niri) return;
+            dispatchLayoutCommand(.{ .niri_toggle_maximize_column = .{
+                .space_key = ctx.workspace.key,
+                .window_id = g_state.windowTabLeader(ctx.focused_wid),
+            } }, ctx.workspace.display_id);
+        },
+        .hk_niri_expand_column => {
+            const ctx = focusedLayoutContext() orelse return;
+            if (ctx.layout_kind != .niri) return;
+            const vp = displayContentFrame(ctx.workspace.display_id) orelse return;
+            dispatchLayoutCommand(.{ .niri_expand_column = .{
+                .space_key = ctx.workspace.key,
+                .window_id = g_state.windowTabLeader(ctx.focused_wid),
+                .viewport_width = vp.width,
+                .inner_gap = displayInnerGap(ctx.workspace.display_id),
+                .options = g_config.niri.toLayoutOptions(),
+            } }, ctx.workspace.display_id);
+        },
+        .hk_niri_center_column => {
+            const ctx = focusedLayoutContext() orelse return;
+            if (ctx.layout_kind != .niri) return;
+            const vp = displayContentFrame(ctx.workspace.display_id) orelse return;
+            dispatchLayoutCommand(.{ .niri_center_column = .{
+                .space_key = ctx.workspace.key,
+                .viewport_width = vp.width,
+                .inner_gap = displayInnerGap(ctx.workspace.display_id),
+                .options = g_config.niri.toLayoutOptions(),
             } }, ctx.workspace.display_id);
         },
         .hk_toggle_split => {
@@ -7196,6 +7294,11 @@ fn retileDisplay(display_id: u32) void {
     const window_count = g_state.layout.windowCount(ws.key);
     if (window_count == 0) return;
 
+    if (g_state.layout.layoutKind(ws.key) == .niri) {
+        retileNiriDisplay(display_id, ws, frame, @floatFromInt(gaps.inner), window_count);
+        return;
+    }
+
     g_layout_entries.clearRetainingCapacity();
     g_layout_entries.ensureTotalCapacity(g_allocator, window_count) catch {
         log.err("retile: layout buffer reserve failed display={d} windows={d}", .{ display_id, window_count });
@@ -7263,6 +7366,226 @@ fn retileDisplay(display_id: u32) void {
         }
 
         applyFrameToTabGroup(entry.wid, target_frame);
+    }
+}
+
+fn collectOtherDisplays(display_id: u32, buf: *[workspace_mod.max_displays]window_mod.Window.Frame) []const window_mod.Window.Frame {
+    var count: usize = 0;
+    for (g_displays[0..g_display_count]) |display| {
+        if (display.id == display_id) continue;
+        buf[count] = .{
+            .x = display.visible.x,
+            .y = display.visible.y,
+            .width = display.visible.w,
+            .height = display.visible.h,
+        };
+        count += 1;
+    }
+    return buf[0..count];
+}
+
+/// Retile a Niri workspace. Pure camera scrolls are driven by an analytical
+/// spring on `CADisplayLink` and applied in a single atomic `SLSTransaction`
+/// per refresh, syncing AX once on settle.
+fn retileNiriDisplay(
+    display_id: u32,
+    ws: state_mod.SpaceRef,
+    frame: window_mod.Window.Frame,
+    inner_gap: f64,
+    window_count: usize,
+) void {
+    const niri_opts = g_config.niri.toLayoutOptions();
+    const target_camera_x = g_state.layout.niri.settleCamera(ws.key, frame.width, inner_gap, niri_opts) orelse return;
+
+    var other_buf: [workspace_mod.max_displays]window_mod.Window.Frame = undefined;
+    const other_displays = collectOtherDisplays(display_id, &other_buf);
+
+    g_niri_entries.clearRetainingCapacity();
+    g_niri_entries.ensureTotalCapacity(g_allocator, window_count) catch {
+        log.err("retile niri: buffer reserve failed display={d} windows={d}", .{ display_id, window_count });
+        return;
+    };
+
+    const scrolling = g_config.animation.enabled and g_niri_scroll.scrollTo(display_id, ws.key, target_camera_x);
+    if (scrolling) {
+        // Apply any size changes immediately at the live camera X so columns
+        // resize cleanly while the strip glides at 120Hz via SLSTransaction.
+        const live_camera_x = g_niri_scroll.currentCameraX(display_id, ws.key) orelse target_camera_x;
+        g_state.layout.projectNiriAtCameraX(ws.key, frame, inner_gap, niri_opts, live_camera_x, other_displays, &g_niri_entries);
+        applyNiriSizesOnly(ws.key, frame);
+        ensureAnimationFrames(display_id);
+        return;
+    }
+
+    g_niri_scroll.snapTo(display_id, ws.key, target_camera_x);
+    g_state.layout.projectNiriAtCameraX(ws.key, frame, inner_gap, niri_opts, target_camera_x, other_displays, &g_niri_entries);
+
+    // Batch pure-translation moves in one atomic SLSTransaction for zero-tear
+    // snap, then issue AX sync / size updates via applyWindowFrame.
+    var sls_moves: [tiling.niri_layout.max_windows]skylight.WindowMove = undefined;
+    var sls_count: usize = 0;
+
+    for (g_niri_entries.items) |entry| {
+        const win = managedWindow(entry.wid) orelse continue;
+        const window_space = managedWindowSpace(win.wid) orelse continue;
+        if (!window_space.key.eql(ws.key)) continue;
+
+        const visible_wid = g_state.windowTabActive(entry.wid);
+        const visible = managedWindow(visible_wid) orelse continue;
+        const target_frame = if (win.is_fullscreen) frame else entry.frame;
+
+        if (!win.is_fullscreen and
+            @abs(visible.frame.width - target_frame.width) <= window_mod.Window.Frame.tolerance and
+            @abs(visible.frame.height - target_frame.height) <= window_mod.Window.Frame.tolerance and
+            (@abs(visible.frame.x - target_frame.x) > window_mod.Window.Frame.tolerance or
+                @abs(visible.frame.y - target_frame.y) > window_mod.Window.Frame.tolerance))
+        {
+            if (sls_count < sls_moves.len) {
+                sls_moves[sls_count] = .{ .wid = visible_wid, .x = target_frame.x, .y = target_frame.y };
+                sls_count += 1;
+            }
+        }
+    }
+
+    if (sls_count > 0) {
+        if (g_sky) |*sky| _ = sky.batchMoveWindows(sls_moves[0..sls_count]);
+    }
+
+    for (g_niri_entries.items) |entry| {
+        const win = managedWindow(entry.wid) orelse continue;
+        const window_space = managedWindowSpace(win.wid) orelse continue;
+        if (!window_space.key.eql(ws.key)) continue;
+
+        const visible_wid = g_state.windowTabActive(entry.wid);
+        var visible = managedWindow(visible_wid) orelse continue;
+        const target_frame = if (win.is_fullscreen) frame else entry.frame;
+
+        if (!framesEqual(visible.frame, target_frame) or
+            g_state.geometry.needsRepair(visible_wid, target_frame, nanoTimestamp()))
+        {
+            g_animator.cancel(visible_wid);
+            if (applyWindowFrame(visible.pid, visible_wid, visible.frame, target_frame, win.is_fullscreen, .layout)) {
+                visible.frame = target_frame;
+                _ = updateManagedWindow(visible);
+            }
+        }
+        applyFrameToTabGroup(entry.wid, target_frame);
+    }
+}
+
+fn applyNiriSizesOnly(space_key: state_mod.SpaceKey, viewport: window_mod.Window.Frame) void {
+    const tol = window_mod.Window.Frame.tolerance;
+    for (g_niri_entries.items) |entry| {
+        const win = managedWindow(entry.wid) orelse continue;
+        const window_space = managedWindowSpace(win.wid) orelse continue;
+        if (!window_space.key.eql(space_key)) continue;
+
+        const visible_wid = g_state.windowTabActive(entry.wid);
+        var visible = managedWindow(visible_wid) orelse continue;
+        const target_frame = if (win.is_fullscreen) viewport else entry.frame;
+
+        const size_changed = @abs(visible.frame.width - target_frame.width) > tol or
+            @abs(visible.frame.height - target_frame.height) > tol;
+        if (!size_changed) continue;
+
+        g_animator.cancel(visible_wid);
+        if (applyWindowFrame(visible.pid, visible_wid, visible.frame, target_frame, win.is_fullscreen, .layout)) {
+            visible.frame = target_frame;
+            _ = updateManagedWindow(visible);
+        }
+        applyFrameToTabGroup(entry.wid, target_frame);
+    }
+}
+
+/// Called on every `CADisplayLink` tick while a Niri strip is scrolling.
+/// Projects all columns at `tick.camera_x` with zero allocations and commits
+/// every window move across all PIDs in a single atomic `SLSTransaction`.
+fn applyNiriScrollTick(display_id: u32, tick: niri_scroll.TickResult) void {
+    const display_slot = displayIndexById(display_id) orelse return;
+    const display = g_displays[display_slot].visible;
+    const gaps = g_displays[display_slot].settings.gaps;
+    const frame = contentFrame(display, gaps.outer);
+    const inner_gap: f64 = @floatFromInt(gaps.inner);
+    const niri_opts = g_config.niri.toLayoutOptions();
+
+    const window_count = g_state.layout.windowCount(tick.space_key);
+    if (window_count == 0) return;
+
+    var other_buf: [workspace_mod.max_displays]window_mod.Window.Frame = undefined;
+    const other_displays = collectOtherDisplays(display_id, &other_buf);
+
+    g_niri_entries.clearRetainingCapacity();
+    g_niri_entries.ensureTotalCapacity(g_allocator, window_count) catch return;
+    g_state.layout.projectNiriAtCameraX(
+        tick.space_key,
+        frame,
+        inner_gap,
+        niri_opts,
+        tick.camera_x,
+        other_displays,
+        &g_niri_entries,
+    );
+
+    var moves: [tiling.niri_layout.max_windows]skylight.WindowMove = undefined;
+    var move_count: usize = 0;
+
+    for (g_niri_entries.items) |entry| {
+        const win = managedWindow(entry.wid) orelse continue;
+        if (win.is_fullscreen) continue;
+        const window_space = managedWindowSpace(win.wid) orelse continue;
+        if (!window_space.key.eql(tick.space_key)) continue;
+
+        const visible_wid = g_state.windowTabActive(entry.wid);
+        var visible = managedWindow(visible_wid) orelse continue;
+
+        if (@abs(visible.frame.x - entry.frame.x) > 0.25 or @abs(visible.frame.y - entry.frame.y) > 0.25) {
+            if (move_count < moves.len) {
+                moves[move_count] = .{ .wid = visible_wid, .x = entry.frame.x, .y = entry.frame.y };
+                move_count += 1;
+            }
+            visible.frame.x = entry.frame.x;
+            visible.frame.y = entry.frame.y;
+            _ = updateManagedWindow(visible);
+        }
+    }
+
+    const committed = if (move_count > 0)
+        (if (g_sky) |*sky| sky.batchMoveWindows(moves[0..move_count]) else false)
+    else
+        true;
+
+    // Fallback to quiet per-app AX position writes only if SLSTransaction is unavailable.
+    if (!committed) {
+        for (g_niri_entries.items) |entry| {
+            const win = managedWindow(entry.wid) orelse continue;
+            if (win.is_fullscreen) continue;
+            const visible_wid = g_state.windowTabActive(entry.wid);
+            const visible = managedWindow(visible_wid) orelse continue;
+            _ = ax_writer.write(visible.pid, visible_wid, entry.frame, .{ .position = true, .size = false, .quiet = true });
+        }
+    }
+
+    if (tick.settled) {
+        syncNiriAxPositions(tick.space_key);
+    }
+}
+
+/// Sync AX positions once after a SkyLight-driven Niri scroll settles so AppKit,
+/// Electron, and Chromium update their internal hit-test and popup geometry.
+fn syncNiriAxPositions(space_key: state_mod.SpaceKey) void {
+    for (g_niri_entries.items) |entry| {
+        const win = managedWindow(entry.wid) orelse continue;
+        if (win.is_fullscreen) continue;
+        const window_space = managedWindowSpace(win.wid) orelse continue;
+        if (!window_space.key.eql(space_key)) continue;
+
+        const visible_wid = g_state.windowTabActive(entry.wid);
+        var visible = managedWindow(visible_wid) orelse continue;
+        if (ax_writer.write(visible.pid, visible_wid, entry.frame, .position_only)) {
+            visible.frame = entry.frame;
+            _ = updateManagedWindow(visible);
+        }
+        applyFrameToTabGroup(entry.wid, entry.frame);
     }
 }
 
@@ -7746,6 +8069,116 @@ fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
             dispatchLayoutCommand(.{ .rotate = .{
                 .space_key = ctx.workspace.key,
                 .degrees = degrees,
+            } }, ctx.workspace.display_id);
+            ipc.writeResponse(client_fd, "ok\n");
+        },
+        .niri_consume_window => |side| {
+            const ctx = focusedLayoutContext() orelse {
+                ipc.writeResponse(client_fd, "err: no focused managed window\n");
+                return;
+            };
+            if (ctx.layout_kind != .niri) {
+                ipc.writeResponse(client_fd, "err: not in niri mode\n");
+                return;
+            }
+            dispatchLayoutCommand(.{ .niri_consume = .{
+                .space_key = ctx.workspace.key,
+                .window_id = g_state.windowTabLeader(ctx.focused_wid),
+                .side = side,
+            } }, ctx.workspace.display_id);
+            ipc.writeResponse(client_fd, "ok\n");
+        },
+        .niri_expel_window => |side| {
+            const ctx = focusedLayoutContext() orelse {
+                ipc.writeResponse(client_fd, "err: no focused managed window\n");
+                return;
+            };
+            if (ctx.layout_kind != .niri) {
+                ipc.writeResponse(client_fd, "err: not in niri mode\n");
+                return;
+            }
+            dispatchLayoutCommand(.{ .niri_expel = .{
+                .space_key = ctx.workspace.key,
+                .window_id = g_state.windowTabLeader(ctx.focused_wid),
+                .side = side,
+                .default_width = g_config.niri.default_column_width,
+            } }, ctx.workspace.display_id);
+            ipc.writeResponse(client_fd, "ok\n");
+        },
+        .niri_cycle_width => |forward| {
+            const ctx = focusedLayoutContext() orelse {
+                ipc.writeResponse(client_fd, "err: no focused managed window\n");
+                return;
+            };
+            if (ctx.layout_kind != .niri) {
+                ipc.writeResponse(client_fd, "err: not in niri mode\n");
+                return;
+            }
+            const niri_opts = g_config.niri.toLayoutOptions();
+            dispatchLayoutCommand(.{ .niri_cycle_width = .{
+                .space_key = ctx.workspace.key,
+                .window_id = g_state.windowTabLeader(ctx.focused_wid),
+                .presets = niri_opts.width_presets,
+                .preset_count = niri_opts.width_preset_count,
+                .forward = forward,
+            } }, ctx.workspace.display_id);
+            ipc.writeResponse(client_fd, "ok\n");
+        },
+        .niri_toggle_maximize_column => {
+            const ctx = focusedLayoutContext() orelse {
+                ipc.writeResponse(client_fd, "err: no focused managed window\n");
+                return;
+            };
+            if (ctx.layout_kind != .niri) {
+                ipc.writeResponse(client_fd, "err: not in niri mode\n");
+                return;
+            }
+            dispatchLayoutCommand(.{ .niri_toggle_maximize_column = .{
+                .space_key = ctx.workspace.key,
+                .window_id = g_state.windowTabLeader(ctx.focused_wid),
+            } }, ctx.workspace.display_id);
+            ipc.writeResponse(client_fd, "ok\n");
+        },
+        .niri_expand_column => {
+            const ctx = focusedLayoutContext() orelse {
+                ipc.writeResponse(client_fd, "err: no focused managed window\n");
+                return;
+            };
+            if (ctx.layout_kind != .niri) {
+                ipc.writeResponse(client_fd, "err: not in niri mode\n");
+                return;
+            }
+            const vp = displayContentFrame(ctx.workspace.display_id) orelse {
+                ipc.writeResponse(client_fd, "err: display unavailable\n");
+                return;
+            };
+            dispatchLayoutCommand(.{ .niri_expand_column = .{
+                .space_key = ctx.workspace.key,
+                .window_id = g_state.windowTabLeader(ctx.focused_wid),
+                .viewport_width = vp.width,
+                .inner_gap = displayInnerGap(ctx.workspace.display_id),
+                .options = g_config.niri.toLayoutOptions(),
+            } }, ctx.workspace.display_id);
+            ipc.writeResponse(client_fd, "ok\n");
+        },
+        .niri_center_column => {
+            const ctx = focusedLayoutContext() orelse {
+                ipc.writeResponse(client_fd, "err: no focused managed window\n");
+                return;
+            };
+            if (ctx.layout_kind != .niri) {
+                ipc.writeResponse(client_fd, "err: not in niri mode\n");
+                return;
+            }
+            const vp = displayContentFrame(ctx.workspace.display_id) orelse {
+                ipc.writeResponse(client_fd, "err: display unavailable\n");
+                return;
+            };
+            dispatchLayoutCommand(.{ .niri_center_column = .{
+                .space_key = ctx.workspace.key,
+                .viewport_width = vp.width,
+                .inner_gap = displayInnerGap(ctx.workspace.display_id),
+                .options = g_config.niri.toLayoutOptions(),
             } }, ctx.workspace.display_id);
             ipc.writeResponse(client_fd, "ok\n");
         },
