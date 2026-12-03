@@ -1435,6 +1435,13 @@ pub const Event = union(enum) {
         window_id: WindowId,
         direction: FocusDirection,
     },
+    niri_snap_focus: struct {
+        space_key: SpaceKey,
+        window_id: WindowId,
+        viewport_width: f64,
+        inner_gap: f64,
+        options: tiling_mod.niri_layout.LayoutOptions,
+    },
     swap_direction: struct {
         window_id: WindowId,
         direction: FocusDirection,

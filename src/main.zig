@@ -359,6 +359,64 @@ fn isVisibleManaged(win: *const window_mod.Window) bool {
 /// panels. Callers must gate on `dim.enabled`. Uses the model's accepted frames
 /// directly (no WindowServer round-trip), except for animating windows, whose
 /// accepted frame is already the animation's target.
+const CornerRadiusEntry = struct {
+    wid: u32 = 0,
+    radius: f64 = dim.default_corner_radius,
+};
+
+var g_corner_radius_cache: [64]CornerRadiusEntry = @splat(.{});
+var g_corner_radius_next: usize = 0;
+
+fn cachedCornerRadius(wid: u32) ?f64 {
+    if (wid == 0) return null;
+    for (g_corner_radius_cache) |entry| {
+        if (entry.wid == wid) return entry.radius;
+    }
+    return null;
+}
+
+fn cacheCornerRadius(wid: u32, radius: f64) void {
+    if (wid == 0) return;
+    for (&g_corner_radius_cache) |*entry| {
+        if (entry.wid == wid) {
+            entry.radius = radius;
+            return;
+        }
+    }
+    g_corner_radius_cache[g_corner_radius_next] = .{ .wid = wid, .radius = radius };
+    g_corner_radius_next = (g_corner_radius_next + 1) % g_corner_radius_cache.len;
+}
+
+fn evictCornerRadius(wid: u32) void {
+    for (&g_corner_radius_cache) |*entry| {
+        if (entry.wid == wid) entry.* = .{};
+    }
+}
+
+fn populateMissingCornerRadii(entries: []dim.Entry) void {
+    const sky = &(g_sky orelse return);
+    var missing_wids: [64]u32 = undefined;
+    var missing_indices: [64]usize = undefined;
+    var missing_count: usize = 0;
+
+    for (entries, 0..) |entry, idx| {
+        if (cachedCornerRadius(entry.wid) != null) continue;
+        if (missing_count >= missing_wids.len) break;
+        missing_wids[missing_count] = entry.wid;
+        missing_indices[missing_count] = idx;
+        missing_count += 1;
+    }
+    if (missing_count == 0) return;
+
+    var queried: [64]?f64 = undefined;
+    sky.queryWindowCornerRadii(missing_wids[0..missing_count], queried[0..missing_count]);
+    for (0..missing_count) |i| {
+        const radius = queried[i] orelse dim.default_corner_radius;
+        cacheCornerRadius(missing_wids[i], radius);
+        entries[missing_indices[i]].corner_radius = radius;
+    }
+}
+
 fn pushDimSnapshot() void {
     const span = trace.begin("dim snapshot");
     defer _ = span.endIfSlow();
@@ -389,7 +447,6 @@ fn pushDimSnapshot() void {
         const space = managedWindowSpace(win.wid) orelse continue;
         if (isDisplayInTransition(space.display_id)) continue;
         const frame = g_animator.displayedFrame(win.wid) orelse win.frame;
-        const radius = if (g_sky) |*sky| sky.windowCornerRadius(win.wid) orelse dim.default_corner_radius else dim.default_corner_radius;
         entries[n] = .{
             .wid = win.wid,
             .pid = win.pid,
@@ -398,10 +455,14 @@ fn pushDimSnapshot() void {
             .y = frame.y,
             .w = frame.width,
             .h = frame.height,
-            .corner_radius = radius,
+            .corner_radius = cachedCornerRadius(win.wid) orelse dim.default_corner_radius,
         };
         n += 1;
     }
+
+    // Batch-resolve any cache misses in a single SLSWindowQueryWindows call
+    // instead of issuing per-window WindowServer IPC on the main thread.
+    populateMissingCornerRadii(entries[0..n]);
 
     // Keep the focused window of every display's visible workspace bright, not
     // just the single globally-focused one, so a multi-display active window
@@ -6637,6 +6698,7 @@ fn removeWindow(wid: u32) void {
 fn executeWindowRemoved(removal: WindowRemoval) void {
     if (managedWindow(removal.window_id) != null) return;
     g_animator.cancel(removal.window_id);
+    evictCornerRadius(removal.window_id);
     ax_writer.forgetWindow(removal.window_id);
     ax_observer.forgetWindowIfGone(removal.process_id, removal.window_id);
 }
@@ -7419,7 +7481,13 @@ fn retileNiriDisplay(
     window_count: usize,
 ) void {
     const niri_opts = g_config.niri.toLayoutOptions();
-    const target_camera_x = g_state.layout.niri.settleCamera(ws.key, frame.width, inner_gap, niri_opts) orelse return;
+    dispatchStateEvent(.{ .layout = .{ .niri_settle_camera = .{
+        .space_key = ws.key,
+        .viewport_width = frame.width,
+        .inner_gap = inner_gap,
+        .options = niri_opts,
+    } } });
+    const target_camera_x = g_state.layout.niriTargetCameraX(ws.key, frame.width, inner_gap, niri_opts) orelse return;
 
     var other_buf: [workspace_mod.max_displays]window_mod.Window.Frame = undefined;
     const other_displays = collectOtherDisplays(display_id, &other_buf);
@@ -7561,17 +7629,14 @@ fn applyNiriScrollTick(display_id: u32, tick: niri_scroll.TickResult) void {
         if (!window_space.key.eql(tick.space_key)) continue;
 
         const visible_wid = g_state.windowTabActive(entry.wid);
-        var visible = managedWindow(visible_wid) orelse continue;
+        if (managedWindow(visible_wid) == null) continue;
 
-        if (@abs(visible.frame.x - entry.frame.x) > 0.25 or @abs(visible.frame.y - entry.frame.y) > 0.25) {
-            if (move_count < moves.len) {
-                moves[move_count] = .{ .wid = visible_wid, .x = entry.frame.x, .y = entry.frame.y };
-                dim_frames[move_count] = entry.frame;
-                move_count += 1;
-            }
-            visible.frame.x = entry.frame.x;
-            visible.frame.y = entry.frame.y;
-            _ = updateManagedWindow(visible);
+        // Intermediate 120Hz ticks never mutate g_state; settled frames are
+        // committed once through the reducer in syncNiriAxPositions.
+        if (move_count < moves.len) {
+            moves[move_count] = .{ .wid = visible_wid, .x = entry.frame.x, .y = entry.frame.y };
+            dim_frames[move_count] = entry.frame;
+            move_count += 1;
         }
     }
 
@@ -7680,17 +7745,22 @@ fn handleNiriTrackpadScroll() void {
             const current_x = g_niri_scroll.currentCameraX(ws.display_id, ws.key) orelse fallback_x;
             const projected_x = niri_scroll.ScrollAnimator.projectedLandingX(current_x, vel_px_s);
             if (g_state.layout.niri.closestColumnWindowForCameraX(ws.key, frame.width, inner_gap, niri_opts, projected_x)) |target_wid| {
-                dispatchStateEvent(.{ .layout = .{ .set_active = .{
+                dispatchStateEvent(.{ .niri_snap_focus = .{
                     .space_key = ws.key,
                     .window_id = target_wid,
+                    .viewport_width = frame.width,
+                    .inner_gap = inner_gap,
+                    .options = niri_opts,
+                } });
+            } else {
+                dispatchStateEvent(.{ .layout = .{ .niri_settle_camera = .{
+                    .space_key = ws.key,
+                    .viewport_width = frame.width,
+                    .inner_gap = inner_gap,
+                    .options = niri_opts,
                 } } });
-                if (managedWindow(target_wid)) |target_win| {
-                    const active_wid = g_state.windowTabActive(target_wid);
-                    const active = managedWindow(active_wid) orelse target_win;
-                    focusWindow(active.pid, active.wid);
-                }
             }
-            const target_x = g_state.layout.niri.settleCamera(ws.key, frame.width, inner_gap, niri_opts) orelse current_x;
+            const target_x = g_state.layout.niriTargetCameraX(ws.key, frame.width, inner_gap, niri_opts) orelse current_x;
             if (g_config.animation.enabled and g_niri_scroll.endGestureTo(ws.display_id, ws.key, target_x, vel_px_s)) {
                 ensureAnimationFrames(ws.display_id);
             } else {

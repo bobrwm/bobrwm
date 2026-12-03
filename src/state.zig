@@ -290,6 +290,7 @@ pub fn reduce(model: *Model, event: Event) Transition {
         },
         .set_insert_point => |insert_point| transition.model.bsp_insert_point = insert_point,
         .focus_direction => |command| command_reducer.reduceFocusDirection(&transition, command),
+        .niri_snap_focus => |command| command_reducer.reduceNiriSnapFocus(&transition, command),
         .swap_direction => |command| command_reducer.reduceSwapDirection(&transition, command),
         .set_window_mode => |command| command_reducer.reduceWindowModeCommand(&transition, command),
         .toggle_window_fullscreen => |command| command_reducer.reduceFullscreenCommand(&transition, command),

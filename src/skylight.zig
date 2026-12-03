@@ -297,33 +297,54 @@ pub const SkyLight = struct {
         return (flags & 2) != 0;
     }
 
-    /// Query WindowServer for `wid`'s exact rendered corner radius in points
-    /// (prefers macOS 26/27 `SLSWindowIteratorGetResolvedCornerRadii`, falling
-    /// back to `SLSWindowIteratorGetCornerRadii`). Returns null if unavailable.
-    pub fn windowCornerRadius(self: *const SkyLight, wid: u32) ?f64 {
-        if (wid == 0) return null;
-        const query_fn = self.windowQueryWindows orelse return null;
-        const copy_fn = self.windowQueryResultCopyWindows orelse return null;
-        const advance_fn = self.windowIteratorAdvance orelse return null;
-        const get_wid_fn = self.windowIteratorGetWindowId orelse return null;
-        if (self.windowIteratorGetResolvedCornerRadii == null and self.windowIteratorGetCornerRadii == null) return null;
+    /// Batch-query WindowServer for the exact rendered corner radii of `wids`
+    /// in a single `SLSWindowQueryWindows` call (prefers macOS 26/27
+    /// `SLSWindowIteratorGetResolvedCornerRadii`, falling back to
+    /// `SLSWindowIteratorGetCornerRadii`). Entries not found remain `null`.
+    pub fn queryWindowCornerRadii(self: *const SkyLight, wids: []const u32, out_radii: []?f64) void {
+        std.debug.assert(wids.len == out_radii.len);
+        @memset(out_radii, null);
+        if (wids.len == 0) return;
 
-        var wid_val: i32 = @bitCast(wid);
-        const wid_num = c.CFNumberCreate(null, c.kCFNumberSInt32Type, &wid_val) orelse return null;
-        defer c.CFRelease(@ptrCast(wid_num));
+        const query_fn = self.windowQueryWindows orelse return;
+        const copy_fn = self.windowQueryResultCopyWindows orelse return;
+        const advance_fn = self.windowIteratorAdvance orelse return;
+        const get_wid_fn = self.windowIteratorGetWindowId orelse return;
+        if (self.windowIteratorGetResolvedCornerRadii == null and self.windowIteratorGetCornerRadii == null) return;
 
-        var values = [_]?*const anyopaque{@ptrCast(wid_num)};
-        const arr = c.CFArrayCreate(null, &values, 1, &c.kCFTypeArrayCallBacks) orelse return null;
+        var num_refs: [64]?*const anyopaque = undefined;
+        const count = @min(wids.len, num_refs.len);
+        var created: usize = 0;
+        defer for (num_refs[0..created]) |ref| {
+            if (ref) |ptr| c.CFRelease(ptr);
+        };
+
+        for (wids[0..count]) |wid| {
+            var wid_val: i32 = @bitCast(wid);
+            const num = c.CFNumberCreate(null, c.kCFNumberSInt32Type, &wid_val) orelse return;
+            num_refs[created] = @ptrCast(num);
+            created += 1;
+        }
+
+        const arr = c.CFArrayCreate(null, &num_refs, @intCast(created), &c.kCFTypeArrayCallBacks) orelse return;
         defer c.CFRelease(@ptrCast(arr));
 
-        const query = query_fn(self.mainConnectionID(), @ptrCast(arr), 0) orelse return null;
+        const query = query_fn(self.mainConnectionID(), @ptrCast(arr), 0) orelse return;
         defer c.CFRelease(query);
 
-        const iter = copy_fn(query) orelse return null;
+        const iter = copy_fn(query) orelse return;
         defer c.CFRelease(iter);
 
-        if (!advance_fn(iter) or get_wid_fn(iter) != wid) return null;
+        while (advance_fn(iter)) {
+            const wid = get_wid_fn(iter);
+            const radius = self.readIteratorCornerRadius(iter) orelse continue;
+            for (wids[0..count], 0..) |wanted, i| {
+                if (wanted == wid) out_radii[i] = radius;
+            }
+        }
+    }
 
+    fn readIteratorCornerRadius(self: *const SkyLight, iter: *const anyopaque) ?f64 {
         if (self.windowIteratorGetResolvedCornerRadii) |resolved_fn| {
             if (resolved_fn(iter, 0)) |radii_arr| {
                 defer c.CFRelease(radii_arr);
@@ -337,6 +358,16 @@ pub const SkyLight = struct {
             }
         }
         return null;
+    }
+
+    /// Query WindowServer for `wid`'s exact rendered corner radius in points
+    /// (prefers macOS 26/27 `SLSWindowIteratorGetResolvedCornerRadii`, falling
+    /// back to `SLSWindowIteratorGetCornerRadii`). Returns null if unavailable.
+    pub fn windowCornerRadius(self: *const SkyLight, wid: u32) ?f64 {
+        if (wid == 0) return null;
+        var out = [_]?f64{null};
+        self.queryWindowCornerRadii(&.{wid}, &out);
+        return out[0];
     }
 
     fn firstPositiveRadius(radii_arr: CFArrayRef) ?f64 {

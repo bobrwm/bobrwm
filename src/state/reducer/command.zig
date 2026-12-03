@@ -65,6 +65,41 @@ pub fn reduceFocusDirection(
     } });
 }
 
+/// Commit a Niri trackpad gesture snap to `command.window_id`: records
+/// workspace focus, updates Niri's active column, settles the camera anchor,
+/// and emits `.focus_window` so activation runs off the main thread.
+pub fn reduceNiriSnapFocus(
+    transition: *Transition,
+    command: @FieldType(Event, "niri_snap_focus"),
+) void {
+    const space = transition.model.space(command.space_key) orelse return;
+    if (transition.model.layout.layoutKind(space.key) != .niri) return;
+    const target = transition.model.window(command.window_id) orelse return;
+    const leader = transition.model.window(target.tab_leader_window_id) orelse return;
+    if (!leader.space_key.eql(space.key)) return;
+    const active_window_id = transition.model.windowTabActive(leader.window_id);
+    const active = transition.model.window(active_window_id) orelse return;
+
+    window_reducer.reduceWorkspaceFocusRecorded(transition, .{
+        .workspace_id = space.workspace_id,
+        .window_id = leader.window_id,
+    });
+    _ = layout_reducer.applyEvent(transition, .{ .set_active = .{
+        .space_key = space.key,
+        .window_id = leader.window_id,
+    } });
+    _ = layout_reducer.applyEvent(transition, .{ .niri_settle_camera = .{
+        .space_key = space.key,
+        .viewport_width = command.viewport_width,
+        .inner_gap = command.inner_gap,
+        .options = command.options,
+    } });
+    transition.addEffect(.{ .focus_window = .{
+        .window_id = active.window_id,
+        .process_id = active.process_id,
+    } });
+}
+
 pub fn reduceSwapDirection(
     transition: *Transition,
     command: @FieldType(Event, "swap_direction"),
