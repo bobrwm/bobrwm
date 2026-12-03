@@ -227,7 +227,15 @@ test "the checker thread reports a stall past the threshold" {
     defer stop();
 
     const scope = begin("staged stall", 7, 0);
-    sleepNs(@as(u64, @intCast(stall_threshold_ns)) + 2 * check_interval_ns);
-    try std.testing.expectEqual(scope.sequence, g_reported_sequence.load(.seq_cst));
+    // The checker samples on its own thread at `check_interval_ns`. A fixed
+    // sleep races a slow scheduler — under build load the checker can miss the
+    // window even though the stall is real — so poll for the report instead.
+    // The stall persists until `end`, so any sample past the threshold counts.
+    var attempts: usize = 0;
+    while (g_reported_sequence.load(.seq_cst) != scope.sequence) {
+        if (attempts == 40) return error.TestUnexpectedResult;
+        attempts += 1;
+        sleepNs(check_interval_ns);
+    }
     end(scope);
 }
