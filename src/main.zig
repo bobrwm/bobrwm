@@ -28,6 +28,7 @@ const loginitem = @import("loginitem.zig");
 const objc_classes = @import("objc_classes.zig");
 const animation_mod = @import("animation.zig");
 const niri_scroll = @import("niri_scroll.zig");
+const multitouch = @import("multitouch.zig");
 const display_link = @import("display_link.zig");
 const ax_mod = @import("ax.zig");
 const app_queue = @import("app_queue.zig");
@@ -2209,6 +2210,7 @@ fn applyReloadedConfig(next: ConfigRuntime) void {
     dim.configure(g_config.dimmed_inactive);
     loginitem.reconcile(g_config.start_at_login);
     configureSwipeEventTap(g_config.swipe.enabled);
+    configureNiriMultitouch();
     syncConfigWatcher();
 
     // Preserve BSP topology and runtime split edits for ordinary config saves.
@@ -2956,6 +2958,8 @@ fn startCore(config_path_arg: ?[]const u8) !void {
         .stiffness = g_config.niri.spring_stiffness,
         .damping_ratio = g_config.niri.spring_damping_ratio,
     });
+    multitouch.init(wakeNiriTrackpadScroll);
+    configureNiriMultitouch();
     display_link.init(animationFrame);
 
     // Inactive-window dimming via SkyLight (SLSSetWindowListBrightness).
@@ -3124,6 +3128,7 @@ fn stopCore() void {
     if (coreReached(.layout)) {
         g_animator.finishAll();
         g_niri_scroll.finishAll();
+        multitouch.deinit();
     }
     // Stop and drain every background producer before releasing g_waker_source
     // so no in-flight callback can signal a freed CFRunLoopSourceRef.
@@ -4152,6 +4157,7 @@ fn handleEvent(ev: *const event_mod.Event) void {
                 .options = g_config.niri.toLayoutOptions(),
             } }, ctx.workspace.display_id);
         },
+        .niri_trackpad_scroll => handleNiriTrackpadScroll(),
         .hk_toggle_split => {
             dispatchStateEvent(.toggle_split_mode);
             log.debug("split mode: {s}", .{@tagName(g_state.bsp_split_mode)});
@@ -7612,6 +7618,80 @@ fn syncNiriAxPositions(space_key: state_mod.SpaceKey) void {
             _ = updateManagedWindow(visible);
         }
         applyFrameToTabGroup(entry.wid, entry.frame);
+    }
+}
+
+fn wakeNiriTrackpadScroll() void {
+    bw_emit_event(@backingInt(event_mod.EventKind.niri_trackpad_scroll), 0, 0);
+}
+
+fn configureNiriMultitouch() void {
+    const enabled = g_config.layout == .niri and g_config.niri.trackpad_scroll;
+    multitouch.configure(enabled, .{
+        .fingers = std.math.clamp(g_config.niri.trackpad_scroll_fingers, 2, 4),
+        .reverse = g_config.niri.trackpad_scroll_reverse,
+    });
+}
+
+/// Apply 1:1 finger-tracked trackpad deltas to the focused Niri display via
+/// atomic `SLSTransaction` and snap with velocity-preserving spring on release.
+fn handleNiriTrackpadScroll() void {
+    const update = multitouch.drain();
+    if (update.phase == .none) return;
+
+    const ws = activeWorkspace();
+    if (g_state.layout.layoutKind(ws.key) != .niri) return;
+    if (g_state.layout.windowCount(ws.key) == 0) return;
+
+    const display_slot = displayIndexById(ws.display_id) orelse return;
+    const display = g_displays[display_slot].visible;
+    const gaps = g_displays[display_slot].settings.gaps;
+    const frame = contentFrame(display, gaps.outer);
+    const inner_gap: f64 = @floatFromInt(gaps.inner);
+    const niri_opts = g_config.niri.toLayoutOptions();
+    const sensitivity = std.math.clamp(g_config.niri.trackpad_scroll_sensitivity, 0.1, 5.0);
+    const scale = frame.width * sensitivity;
+
+    const fallback_x = g_state.layout.niriTargetCameraX(ws.key, frame.width, inner_gap, niri_opts) orelse 0.0;
+    const delta_px = update.delta_x * scale;
+    const vel_px_s = update.velocity_x * scale;
+
+    switch (update.phase) {
+        .none => return,
+        .began, .changed => {
+            const live_x = g_niri_scroll.applyGestureDelta(ws.display_id, ws.key, fallback_x, delta_px, vel_px_s);
+            applyNiriScrollTick(ws.display_id, .{
+                .space_key = ws.key,
+                .camera_x = live_x,
+                .settled = false,
+            });
+        },
+        .ended => {
+            const current_x = g_niri_scroll.currentCameraX(ws.display_id, ws.key) orelse fallback_x;
+            const projected_x = niri_scroll.ScrollAnimator.projectedLandingX(current_x, vel_px_s);
+            if (g_state.layout.niri.closestColumnWindowForCameraX(ws.key, frame.width, inner_gap, niri_opts, projected_x)) |target_wid| {
+                dispatchStateEvent(.{ .layout = .{ .set_active = .{
+                    .space_key = ws.key,
+                    .window_id = target_wid,
+                } } });
+                if (managedWindow(target_wid)) |target_win| {
+                    const active_wid = g_state.windowTabActive(target_wid);
+                    const active = managedWindow(active_wid) orelse target_win;
+                    focusWindow(active.pid, active.wid);
+                }
+            }
+            const target_x = g_state.layout.niri.settleCamera(ws.key, frame.width, inner_gap, niri_opts) orelse current_x;
+            if (g_config.animation.enabled and g_niri_scroll.endGestureTo(ws.display_id, ws.key, target_x, vel_px_s)) {
+                ensureAnimationFrames(ws.display_id);
+            } else {
+                g_niri_scroll.snapTo(ws.display_id, ws.key, target_x);
+                applyNiriScrollTick(ws.display_id, .{
+                    .space_key = ws.key,
+                    .camera_x = target_x,
+                    .settled = true,
+                });
+            }
+        },
     }
 }
 

@@ -640,6 +640,43 @@ pub const Store = struct {
         return self.computeTargetCameraX(state, viewport_width, inner_gap, opts);
     }
 
+    /// Return the active window of the column whose center is closest to the
+    /// viewport center at `projected_camera_x`. Used to snap trackpad flicks.
+    pub fn closestColumnWindowForCameraX(
+        self: *const Store,
+        space_key: SpaceKey,
+        viewport_width: f64,
+        inner_gap: f64,
+        opts: LayoutOptions,
+        projected_camera_x: f64,
+    ) ?WindowId {
+        const state = self.spaceState(space_key) orelse return null;
+        if (state.col_count == 0 or viewport_width <= 0) return null;
+
+        const target_center = projected_camera_x + viewport_width / 2.0;
+        var best_col: ColId = none_id;
+        var best_dist: f64 = std.math.inf(f64);
+
+        var strip_x: f64 = 0.0;
+        var cid = state.first_col;
+        while (cid != none_id) {
+            const w = self.resolvedColumnWidth(state, cid, viewport_width, inner_gap, opts);
+            const col_center = strip_x + w / 2.0;
+            const dist = @abs(col_center - target_center);
+            if (dist < best_dist) {
+                best_dist = dist;
+                best_col = cid;
+            }
+            strip_x += w + inner_gap;
+            cid = self.columns[cid].next;
+        }
+        if (best_col == none_id) return null;
+        const col = self.columns[best_col];
+        const wslot = if (col.active_win != none_id) col.active_win else col.first_win;
+        if (wslot == none_id) return null;
+        return self.windows[wslot].window_id;
+    }
+
     /// Project all windows in `space_key` at the settled target camera position.
     /// Zero heap allocations; caller ensures `output` has capacity >= `windowCount`.
     pub fn computeLayout(

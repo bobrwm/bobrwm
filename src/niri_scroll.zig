@@ -208,6 +208,71 @@ pub const ScrollAnimator = struct {
         return true;
     }
 
+    /// Project where a momentum scroll at `current_x` with `velocity_px_s`
+    /// would naturally coast to rest (macOS standard 0.997 deceleration rate).
+    pub fn projectedLandingX(current_x: f64, velocity_px_s: f64) f64 {
+        // decay_rate = 1000 * ln(0.997) ≈ -3.004509
+        const decay_rate: f64 = -3.004509;
+        return current_x - (velocity_px_s / decay_rate);
+    }
+
+    /// Apply a live 1:1 trackpad gesture delta in pixels, pausing any running
+    /// spring and returning the updated `camera_x` for immediate rendering.
+    pub fn applyGestureDelta(
+        self: *ScrollAnimator,
+        display_id: u32,
+        space_key: SpaceKey,
+        fallback_x: f64,
+        delta_px: f64,
+        velocity_px_s: f64,
+    ) f64 {
+        const slot = self.ensureSlot(display_id) orelse return fallback_x + delta_px;
+        if (!slot.occupied or !slot.space_key.eql(space_key)) {
+            slot.* = .{
+                .occupied = true,
+                .display_id = display_id,
+                .space_key = space_key,
+                .current_x = fallback_x,
+                .target_x = fallback_x,
+            };
+        }
+        slot.active = false;
+        slot.start_time_ns = null;
+        slot.current_x += delta_px;
+        slot.target_x = slot.current_x;
+        slot.current_vel = velocity_px_s;
+        return slot.current_x;
+    }
+
+    /// Finish a trackpad gesture by launching a velocity-preserving spring from
+    /// the live gesture position to `target_x`.
+    pub fn endGestureTo(
+        self: *ScrollAnimator,
+        display_id: u32,
+        space_key: SpaceKey,
+        target_x: f64,
+        velocity_px_s: f64,
+    ) bool {
+        const slot = self.ensureSlot(display_id) orelse return false;
+        if (!slot.occupied or !slot.space_key.eql(space_key)) {
+            self.snapTo(display_id, space_key, target_x);
+            return false;
+        }
+        slot.current_vel = velocity_px_s;
+        if (@abs(target_x - slot.current_x) < position_epsilon and @abs(velocity_px_s) < velocity_epsilon) {
+            slot.current_x = target_x;
+            slot.target_x = target_x;
+            slot.current_vel = 0.0;
+            slot.active = false;
+            return false;
+        }
+        slot.spring = Spring.init(slot.current_x, target_x, velocity_px_s, self.params);
+        slot.target_x = target_x;
+        slot.start_time_ns = null;
+        slot.active = true;
+        return true;
+    }
+
     /// Advance the scroll spring for `display_id` to `target_ns`.
     pub fn tick(self: *ScrollAnimator, display_id: u32, anchor_ns: i128, target_ns: i128) ?TickResult {
         const slot = self.findMut(display_id) orelse return null;

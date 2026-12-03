@@ -455,6 +455,15 @@ pub const NiriConfig = struct {
     /// Spring damping ratio for smooth Niri strip scrolling. `1.0` is
     /// critically damped (no bounce); lower values bounce slightly.
     spring_damping_ratio: f64 = 1.0,
+    /// Enable 120Hz continuous horizontal Niri strip scrolling via Apple
+    /// trackpad multitouch gestures.
+    trackpad_scroll: bool = false,
+    /// Number of fingers used for Niri trackpad strip scrolling (2 through 4).
+    trackpad_scroll_fingers: u8 = 3,
+    /// Sensitivity multiplier for Niri trackpad strip scrolling.
+    trackpad_scroll_sensitivity: f64 = 1.0,
+    /// Reverse the horizontal direction of Niri trackpad strip scrolling.
+    trackpad_scroll_reverse: bool = false,
 
     pub fn toLayoutOptions(self: NiriConfig) tiling.niri_layout.LayoutOptions {
         return .{

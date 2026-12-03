@@ -520,6 +520,20 @@ pub fn build(b: *std.Build) !void {
 
     const run_niri_scroll_tests = b.addRunArtifact(niri_scroll_tests);
 
+    const multitouch_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/multitouch.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    multitouch_test_mod.addImport("c", c_mod);
+
+    const multitouch_tests = b.addTest(.{
+        .name = "multitouch-tests",
+        .root_module = multitouch_test_mod,
+    });
+
+    const run_multitouch_tests = b.addRunArtifact(multitouch_tests);
+
     const state_test_mod = b.createModule(.{
         .root_source_file = b.path("src/state.zig"),
         .target = target,
@@ -897,6 +911,7 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&run_tiling_tests.step);
     test_step.dependOn(&run_niri_layout_tests.step);
     test_step.dependOn(&run_niri_scroll_tests.step);
+    test_step.dependOn(&run_multitouch_tests.step);
     test_step.dependOn(&run_state_tests.step);
     test_step.dependOn(&run_statusbar_tests.step);
     test_step.dependOn(&run_dim_tests.step);
