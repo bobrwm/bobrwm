@@ -1659,7 +1659,13 @@ pub const Transition = struct {
     effect_count: u8 = 0,
 
     pub fn addEffect(self: *Transition, effect: Effect) void {
-        std.debug.assert(self.effect_count < self.effects.len);
+        // `effects` is a fixed stack array, so exceeding it would be an
+        // out-of-bounds write. A debug-only assert leaves that undefined in
+        // ReleaseFast; panic in every mode instead so a reducer that grows
+        // past the capacity fails loudly rather than corrupting the stack.
+        if (self.effect_count >= self.effects.len) {
+            @panic("transition effect capacity exceeded");
+        }
         self.effects[self.effect_count] = effect;
         self.effect_count += 1;
     }
