@@ -388,6 +388,7 @@ fn pushDimSnapshot() void {
         const space = managedWindowSpace(win.wid) orelse continue;
         if (isDisplayInTransition(space.display_id)) continue;
         const frame = g_animator.displayedFrame(win.wid) orelse win.frame;
+        const radius = if (g_sky) |*sky| sky.windowCornerRadius(win.wid) orelse dim.default_corner_radius else dim.default_corner_radius;
         entries[n] = .{
             .wid = win.wid,
             .pid = win.pid,
@@ -396,6 +397,7 @@ fn pushDimSnapshot() void {
             .y = frame.y,
             .w = frame.width,
             .h = frame.height,
+            .corner_radius = radius,
         };
         n += 1;
     }

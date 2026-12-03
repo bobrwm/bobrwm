@@ -71,6 +71,11 @@ pub const ProcessSerialNumber = extern struct {
 pub const SetFrontProcessFn = *const fn (*ProcessSerialNumber, u32, u32) callconv(.c) c_int;
 pub const PostEventRecordFn = *const fn (*ProcessSerialNumber, [*]u8) callconv(.c) c_int;
 pub const AppUnresponsiveStatusFn = *const fn (c_int, *const ProcessSerialNumber, ?*f64, *u32) callconv(.c) c_int;
+pub const WindowQueryWindowsFn = *const fn (c_int, CFArrayRef, usize) callconv(.c) ?*const anyopaque;
+pub const WindowQueryResultCopyWindowsFn = *const fn (*const anyopaque) callconv(.c) ?*const anyopaque;
+pub const WindowIteratorAdvanceFn = *const fn (*const anyopaque) callconv(.c) bool;
+pub const WindowIteratorGetWindowIdFn = *const fn (*const anyopaque) callconv(.c) u32;
+pub const WindowIteratorGetCornerRadiiFn = *const fn (*const anyopaque, isize) callconv(.c) ?CFArrayRef;
 
 extern "c" fn GetProcessForPID(pid: i32, psn: *ProcessSerialNumber) i32;
 
@@ -105,6 +110,12 @@ pub const SkyLight = struct {
     setFrontProcessWithOptions: ?SetFrontProcessFn,
     postEventRecordTo: ?PostEventRecordFn,
     appUnresponsiveStatus: ?AppUnresponsiveStatusFn,
+    windowQueryWindows: ?WindowQueryWindowsFn,
+    windowQueryResultCopyWindows: ?WindowQueryResultCopyWindowsFn,
+    windowIteratorAdvance: ?WindowIteratorAdvanceFn,
+    windowIteratorGetWindowId: ?WindowIteratorGetWindowIdFn,
+    windowIteratorGetCornerRadii: ?WindowIteratorGetCornerRadiiFn,
+    windowIteratorGetResolvedCornerRadii: ?WindowIteratorGetCornerRadiiFn,
     copyManagedDisplaySpaces: ?CopyManagedDisplaySpacesFn,
     managedDisplayIsAnimating: ?ManagedDisplayIsAnimatingFn,
     getSpaceManagementMode: ?GetSpaceManagementModeFn,
@@ -198,6 +209,12 @@ pub const SkyLight = struct {
             .setFrontProcessWithOptions = set_front,
             .postEventRecordTo = post_event,
             .appUnresponsiveStatus = lib.lookup(AppUnresponsiveStatusFn, "SLSEventAppUnresponsiveStatus"),
+            .windowQueryWindows = lib.lookup(WindowQueryWindowsFn, "SLSWindowQueryWindows"),
+            .windowQueryResultCopyWindows = lib.lookup(WindowQueryResultCopyWindowsFn, "SLSWindowQueryResultCopyWindows"),
+            .windowIteratorAdvance = lib.lookup(WindowIteratorAdvanceFn, "SLSWindowIteratorAdvance"),
+            .windowIteratorGetWindowId = lib.lookup(WindowIteratorGetWindowIdFn, "SLSWindowIteratorGetWindowID"),
+            .windowIteratorGetCornerRadii = lib.lookup(WindowIteratorGetCornerRadiiFn, "SLSWindowIteratorGetCornerRadii"),
+            .windowIteratorGetResolvedCornerRadii = lib.lookup(WindowIteratorGetCornerRadiiFn, "SLSWindowIteratorGetResolvedCornerRadii"),
             .copyManagedDisplaySpaces = copy_managed_display_spaces,
             .managedDisplayIsAnimating = lib.lookup(ManagedDisplayIsAnimatingFn, "SLSManagedDisplayIsAnimating"),
             .getSpaceManagementMode = lib.lookup(GetSpaceManagementModeFn, "SLSGetSpaceManagementMode"),
@@ -260,6 +277,62 @@ pub const SkyLight = struct {
         var flags: u32 = 0;
         if (status_fn(cid, &psn, null, &flags) != 0) return false;
         return (flags & 2) != 0;
+    }
+
+    /// Query WindowServer for `wid`'s exact rendered corner radius in points
+    /// (prefers macOS 26/27 `SLSWindowIteratorGetResolvedCornerRadii`, falling
+    /// back to `SLSWindowIteratorGetCornerRadii`). Returns null if unavailable.
+    pub fn windowCornerRadius(self: *const SkyLight, wid: u32) ?f64 {
+        if (wid == 0) return null;
+        const query_fn = self.windowQueryWindows orelse return null;
+        const copy_fn = self.windowQueryResultCopyWindows orelse return null;
+        const advance_fn = self.windowIteratorAdvance orelse return null;
+        const get_wid_fn = self.windowIteratorGetWindowId orelse return null;
+        if (self.windowIteratorGetResolvedCornerRadii == null and self.windowIteratorGetCornerRadii == null) return null;
+
+        var wid_val: i32 = @bitCast(wid);
+        const wid_num = c.CFNumberCreate(null, c.kCFNumberSInt32Type, &wid_val) orelse return null;
+        defer c.CFRelease(@ptrCast(wid_num));
+
+        var values = [_]?*const anyopaque{@ptrCast(wid_num)};
+        const arr = c.CFArrayCreate(null, &values, 1, &c.kCFTypeArrayCallBacks) orelse return null;
+        defer c.CFRelease(@ptrCast(arr));
+
+        const query = query_fn(self.mainConnectionID(), @ptrCast(arr), 0) orelse return null;
+        defer c.CFRelease(query);
+
+        const iter = copy_fn(query) orelse return null;
+        defer c.CFRelease(iter);
+
+        if (!advance_fn(iter) or get_wid_fn(iter) != wid) return null;
+
+        if (self.windowIteratorGetResolvedCornerRadii) |resolved_fn| {
+            if (resolved_fn(iter, 0)) |radii_arr| {
+                defer c.CFRelease(radii_arr);
+                if (firstPositiveRadius(radii_arr)) |r| return r;
+            }
+        }
+        if (self.windowIteratorGetCornerRadii) |raw_fn| {
+            if (raw_fn(iter, 0)) |radii_arr| {
+                defer c.CFRelease(radii_arr);
+                if (firstPositiveRadius(radii_arr)) |r| return r;
+            }
+        }
+        return null;
+    }
+
+    fn firstPositiveRadius(radii_arr: CFArrayRef) ?f64 {
+        const count = c.CFArrayGetCount(@ptrCast(radii_arr));
+        if (count <= 0) return null;
+        var i: c.CFIndex = 0;
+        while (i < count) : (i += 1) {
+            const elem = c.CFArrayGetValueAtIndex(@ptrCast(radii_arr), i) orelse continue;
+            var val: f64 = 0.0;
+            if (c.CFNumberGetValue(@ptrCast(elem), c.kCFNumberFloat64Type, &val) != 0) {
+                if (std.math.isFinite(val) and val >= 0.0 and val <= 64.0) return val;
+            }
+        }
+        return null;
     }
 
     /// Return the resolved `SLSTransaction*` function table for batching

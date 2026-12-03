@@ -30,6 +30,10 @@ pub var enabled: bool = false;
 /// Overlay opacity in [0, 1] (0 = transparent, 1 = fully black).
 pub var level: f64 = 0.35;
 
+/// Default corner radius (points) used when WindowServer does not report a
+/// window's exact resolved corner radius.
+pub const default_corner_radius: f64 = 10.0;
+
 /// A window to (potentially) dim, in CG coordinates (top-left origin).
 pub const Entry = struct {
     wid: u32,
@@ -39,6 +43,7 @@ pub const Entry = struct {
     y: f64,
     w: f64,
     h: f64,
+    corner_radius: f64 = default_corner_radius,
 };
 
 const max_overlays = 64;
@@ -188,6 +193,7 @@ const Slot = struct {
     /// updating AppKit's cached frame origin. A subsequent resize re-asserts
     /// the CG origin via SLS so AppKit cannot skip an unchanged cached origin.
     origin_sls_dirty: bool = false,
+    corner_radius: f64 = default_corner_radius,
 };
 
 var slots: [max_overlays]Slot = undefined;
@@ -306,6 +312,7 @@ fn ensureOverlay(e: Entry, batch: *Batch) void {
     for (slots[0..slot_count]) |*s| {
         if (s.shown and s.wid == e.wid) {
             s.display_id = e.display_id;
+            updateSlotCornerRadius(s, e.corner_radius);
             if (!cgRectEql(s.cg_frame, target)) {
                 const path = moveOrResizeSlot(s, target, batch);
                 orderAbove(s, batch, path == .appkit_resized);
@@ -321,6 +328,7 @@ fn ensureOverlay(e: Entry, batch: *Batch) void {
     s.pid = e.pid;
     s.display_id = e.display_id;
     s.shown = true;
+    updateSlotCornerRadius(s, e.corner_radius);
 
     if (s.backing_ready) {
         const path = moveOrResizeSlot(s, target, batch);
@@ -350,6 +358,17 @@ const PlacementPath = enum {
     sls_moved,
     appkit_resized,
 };
+
+fn updateSlotCornerRadius(s: *Slot, radius: f64) void {
+    const clamped = if (std.math.isFinite(radius) and radius >= 0.0 and radius <= 64.0) radius else default_corner_radius;
+    if (@abs(s.corner_radius - clamped) <= 0.25) return;
+    s.corner_radius = clamped;
+    const content = s.panel.msgSend(objc.Object, "contentView", .{});
+    if (content.value == null) return;
+    const layer = content.msgSend(objc.Object, "layer", .{});
+    if (layer.value == null) return;
+    layer.msgSend(void, "setCornerRadius:", .{clamped});
+}
 
 /// Update a backing-ready panel's geometry: pure moves encode directly into
 /// `batch` via `SLSTransactionMoveWindowWithGroup` (~4us for 4 overlays),
