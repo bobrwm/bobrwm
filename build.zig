@@ -162,6 +162,17 @@ pub fn build(b: *std.Build) !void {
     }
     const c_mod = translate_c.createModule();
 
+    // Translate the Swift-facing UI header so statusbar.zig can prove its
+    // `extern struct` mirror matches the C layout at compile time.
+    const ui_abi_translate = b.addTranslateC(.{
+        .root_source_file = b.path("macos/include/bobrwm_ui.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    ui_abi_translate.addSystemIncludePath(.{ .cwd_relative = sdk_include });
+    const ui_abi_mod = ui_abi_translate.createModule();
+
     // Hand-written extern decls for CGEvent/CGWindow symbols Aro can't
     // translate. Needs `c` itself in scope to reference shared types.
     const cg_extra_mod = b.createModule(.{
@@ -183,6 +194,8 @@ pub fn build(b: *std.Build) !void {
         .sdk_private_frameworks = sdk_private_frameworks,
     };
     configureAppModule(exe_mod, app_module_dependencies);
+    // statusbar.zig imports the translated UI header to assert the C ABI layout.
+    exe_mod.addImport("bobrwm_ui_abi", ui_abi_mod);
 
     // Match Ghostty's embedding model: Zig emits a static core and Swift owns
     // the final Apple-linker invocation and NSApplication lifecycle.
@@ -514,6 +527,7 @@ pub fn build(b: *std.Build) !void {
         .link_libc = true,
     });
     configureAppModule(statusbar_test_mod, app_module_dependencies);
+    statusbar_test_mod.addImport("bobrwm_ui_abi", ui_abi_mod);
 
     const statusbar_tests = b.addTest(.{
         .name = "statusbar-tests",

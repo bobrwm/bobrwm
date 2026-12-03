@@ -84,6 +84,55 @@ const WorkspaceState = extern struct {
     display_order: u8,
 };
 
+// macos/include/bobrwm_ui.h is the source of truth for this boundary; the
+// `extern struct`s above mirror it by hand. The build translates the header
+// into this module, and the comptime block below proves the layout matches so
+// a field reorder or size change on either side fails the build instead of
+// silently corrupting the ABI at runtime.
+const abi = @import("bobrwm_ui_abi");
+
+comptime {
+    assertExternLayout(abi.BWSettings, Settings);
+    assertExternLayout(abi.BWAppRule, AppRule);
+    assertExternLayout(abi.BWMenuBarCallbacks, Callbacks);
+    assertExternLayout(abi.BWModifiers, Modifiers);
+    assertExternLayout(abi.BWWorkspace, Workspace);
+    assertExternLayout(abi.BWWorkspaceState, WorkspaceState);
+}
+
+/// Field types may legitimately differ: translate-c renders `const char *` as
+/// `[*c]const u8`, while the Zig side uses a sentinel pointer. Compare size,
+/// alignment, and every field's offset by name instead of exact field types.
+fn assertExternLayout(comptime c_type: type, comptime zig_type: type) void {
+    comptime {
+        if (@sizeOf(c_type) != @sizeOf(zig_type)) {
+            @compileError(std.fmt.comptimePrint(
+                "ABI size mismatch: C {s} is {d} bytes, Zig {s} is {d}",
+                .{ @typeName(c_type), @sizeOf(c_type), @typeName(zig_type), @sizeOf(zig_type) },
+            ));
+        }
+        if (@alignOf(c_type) != @alignOf(zig_type)) {
+            @compileError(std.fmt.comptimePrint(
+                "ABI alignment mismatch: C {s} is {d}, Zig {s} is {d}",
+                .{ @typeName(c_type), @alignOf(c_type), @typeName(zig_type), @alignOf(zig_type) },
+            ));
+        }
+        for (@typeInfo(zig_type).@"struct".field_names) |field_name| {
+            if (@offsetOf(c_type, field_name) != @offsetOf(zig_type, field_name)) {
+                @compileError(std.fmt.comptimePrint(
+                    "ABI offset mismatch for Zig {s}.{s}: C {d}, Zig {d}",
+                    .{
+                        @typeName(zig_type),
+                        field_name,
+                        @offsetOf(c_type, field_name),
+                        @offsetOf(zig_type, field_name),
+                    },
+                ));
+            }
+        }
+    }
+}
+
 /// Visible workspace and its display origin in global screen coordinates.
 pub const ActiveWorkspace = struct {
     workspace_id: u8,
