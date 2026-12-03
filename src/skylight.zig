@@ -70,6 +70,9 @@ pub const ProcessSerialNumber = extern struct {
 
 pub const SetFrontProcessFn = *const fn (*ProcessSerialNumber, u32, u32) callconv(.c) c_int;
 pub const PostEventRecordFn = *const fn (*ProcessSerialNumber, [*]u8) callconv(.c) c_int;
+pub const AppUnresponsiveStatusFn = *const fn (c_int, *const ProcessSerialNumber, ?*f64, *u32) callconv(.c) c_int;
+
+extern "c" fn GetProcessForPID(pid: i32, psn: *ProcessSerialNumber) i32;
 
 pub const TransactionRef = *anyopaque;
 // Verified against macOS 27.2.1 ARM64 SkyLight: transaction setters and
@@ -101,6 +104,7 @@ pub const SkyLight = struct {
     /// missing the caller falls back to Cocoa activation.
     setFrontProcessWithOptions: ?SetFrontProcessFn,
     postEventRecordTo: ?PostEventRecordFn,
+    appUnresponsiveStatus: ?AppUnresponsiveStatusFn,
     copyManagedDisplaySpaces: ?CopyManagedDisplaySpacesFn,
     managedDisplayIsAnimating: ?ManagedDisplayIsAnimatingFn,
     getSpaceManagementMode: ?GetSpaceManagementModeFn,
@@ -193,6 +197,7 @@ pub const SkyLight = struct {
             .findWindowAndOwner = lib.lookup(FindWindowAndOwnerFn, "SLSFindWindowAndOwner"),
             .setFrontProcessWithOptions = set_front,
             .postEventRecordTo = post_event,
+            .appUnresponsiveStatus = lib.lookup(AppUnresponsiveStatusFn, "SLSEventAppUnresponsiveStatus"),
             .copyManagedDisplaySpaces = copy_managed_display_spaces,
             .managedDisplayIsAnimating = lib.lookup(ManagedDisplayIsAnimatingFn, "SLSManagedDisplayIsAnimating"),
             .getSpaceManagementMode = lib.lookup(GetSpaceManagementModeFn, "SLSGetSpaceManagementMode"),
@@ -241,6 +246,20 @@ pub const SkyLight = struct {
 
     pub fn supportsWindowHitTesting(self: *const SkyLight) bool {
         return self.findWindowAndOwner != null;
+    }
+
+    /// Ask WindowServer whether `pid` is currently unresponsive (beachballing).
+    /// Returns false if the symbol is unavailable or the PID cannot be resolved.
+    pub fn isAppUnresponsive(self: *const SkyLight, pid: i32) bool {
+        if (pid <= 0) return false;
+        const status_fn = self.appUnresponsiveStatus orelse return false;
+        var psn: ProcessSerialNumber = .{ .high = 0, .low = 0 };
+        if (GetProcessForPID(pid, &psn) != 0) return false;
+        const cid = self.mainConnectionID();
+        if (cid == 0) return false;
+        var flags: u32 = 0;
+        if (status_fn(cid, &psn, null, &flags) != 0) return false;
+        return (flags & 2) != 0;
     }
 
     /// Return the resolved `SLSTransaction*` function table for batching

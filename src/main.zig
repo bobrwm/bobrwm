@@ -1868,6 +1868,11 @@ fn setFrontProcessViaSkylight(pid: i32, wid: u32) bool {
     return setFrontProcessViaSkylightPsn(&psn, wid);
 }
 
+fn isAppUnresponsiveViaSkylight(pid: i32) bool {
+    const sky = &(g_sky orelse return false);
+    return sky.isAppUnresponsive(pid);
+}
+
 fn setFrontProcessViaSkylightPsn(psn: *skylight.ProcessSerialNumber, wid: u32) bool {
     const sky = g_sky orelse return false;
     const set_front = sky.setFrontProcessWithOptions orelse return false;
@@ -2957,6 +2962,7 @@ fn startCore(config_path_arg: ?[]const u8) !void {
 
     app_queue.start();
     ax_writer.init(geometryWriteFailed, setFrontProcessViaSkylight);
+    ax_writer.setUnresponsiveCheck(isAppUnresponsiveViaSkylight);
     focus_query.init();
     window_readiness.init();
     app_windows.init();

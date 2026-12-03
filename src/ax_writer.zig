@@ -50,6 +50,9 @@ pub const FailureFn = *const fn (pid: i32, wid: u32) void;
 /// Makes the window's app frontmost with the window keyed. Called on the
 /// app's queue, so it must be safe off the main thread.
 pub const ActivateFn = *const fn (pid: i32, wid: u32) bool;
+/// Optional fast WindowServer check for hung/beachballing apps. Called on the
+/// app's queue before blocking on AX IPC.
+pub const IsUnresponsiveFn = *const fn (pid: i32) bool;
 
 /// Bounds how long a hung app can hold its own queue. AX defaults to six
 /// seconds; a write that slow is already useless as feedback.
@@ -110,6 +113,7 @@ var g_pending: [max_pending]Pending = undefined;
 var g_pending_count: usize = 0;
 var g_on_failure: ?FailureFn = null;
 var g_activate: ?ActivateFn = null;
+var g_is_unresponsive: ?IsUnresponsiveFn = null;
 
 const Focus = struct {
     pid: i32,
@@ -132,6 +136,12 @@ pub fn init(on_failure: FailureFn, activate: ActivateFn) void {
     app_queue.setHandler(.write, runWrites);
     app_queue.setHandler(.focus, runFocus);
     app_queue.setStopHandler(stopApp);
+}
+
+/// Register an optional WindowServer responsiveness probe so hung apps skip
+/// blocking AX bursts immediately instead of waiting on the 1s timeout.
+pub fn setUnresponsiveCheck(check: ?IsUnresponsiveFn) void {
+    g_is_unresponsive = check;
 }
 
 fn stopApp(app: app_queue.App) void {
@@ -317,6 +327,19 @@ fn appState(app: app_queue.App) *App {
 /// Stop after eight writes or eight milliseconds so focus and query jobs
 /// get a turn too. One slow AX write can take longer than eight milliseconds.
 fn runWrites(app: app_queue.App) void {
+    if (g_is_unresponsive) |is_unresponsive| {
+        if (is_unresponsive(app.pid)) {
+            log.debug("skipping AX write burst for unresponsive pid={d}", .{app.pid});
+            while (true) {
+                c.os_unfair_lock_lock(&g_lock);
+                const pending = takePending(app.pid);
+                c.os_unfair_lock_unlock(&g_lock);
+                const write_request = pending orelse break;
+                if (!write_request.write.quiet) reportFailure(write_request);
+            }
+            return;
+        }
+    }
     const state = appState(app);
     const strings = ax.strings().?;
     const ax_app = c.AXUIElementCreateApplication(app.pid) orelse return;
