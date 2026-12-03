@@ -8,9 +8,35 @@ const runtime_paths = @import("runtime_paths.zig");
 
 const log = std.log.scoped(.ipc);
 
-/// Dispatch callback: receives the trimmed command string and the client fd.
-/// Callee writes the response to client_fd before returning.
-pub const DispatchFn = *const fn (cmd: []const u8, client_fd: posix.socket_t) void;
+/// Dispatch callback: receives the trimmed command string and a response
+/// buffer. The callee appends the response; the dispatcher writes it to the
+/// client off the main thread.
+pub const DispatchFn = *const fn (cmd: []const u8, response: *Response) void;
+
+/// Accumulates an IPC response on the main thread. The bytes are handed to the
+/// transport's writer queue, which owns the socket write, so a slow or stalled
+/// client never blocks the main-thread drain.
+pub const Response = struct {
+    writer: std.Io.Writer.Allocating,
+
+    pub fn init(allocator: std.mem.Allocator) Response {
+        return .{ .writer = .init(allocator) };
+    }
+
+    pub fn deinit(self: *Response) void {
+        self.writer.deinit();
+    }
+
+    /// Append response bytes. Allocation failure drops the output; a response
+    /// is best-effort and the client sees a closed connection.
+    pub fn write(self: *Response, bytes: []const u8) void {
+        self.writer.writer.writeAll(bytes) catch {};
+    }
+
+    pub fn items(self: *Response) []const u8 {
+        return self.writer.written();
+    }
+};
 
 pub const IpcCommand = union(enum) {
     retile,
