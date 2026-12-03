@@ -147,14 +147,23 @@ pub fn merge(arena: Allocator, layers: []const *const Layer) Allocator.Error!Mer
     };
 
     var keybinds: Entries(Keybind) = .empty;
+    var rules: Entries(AppRule) = .empty;
+
+    for (layers) |layer| {
+        std.debug.assert(layer.kind != .default);
+        mergeSettings(Config, &merged.config, &merged.origins, layer.settings, layer.kind);
+    }
+
     for (config.default_keybinds) |keybind| {
         try keybinds.append(arena, .{ .value = keybind, .origin = .{} });
     }
-    var rules: Entries(AppRule) = .empty;
+    if (merged.config.layout == .niri) {
+        for (config.default_niri_keybinds) |keybind| {
+            try keybinds.append(arena, .{ .value = keybind, .origin = .{} });
+        }
+    }
 
     for (layers, 0..) |layer, layer_index| {
-        std.debug.assert(layer.kind != .default);
-        mergeSettings(Config, &merged.config, &merged.origins, layer.settings, layer.kind);
         for (layer.keybinds.items) |op| {
             const origin: Origin = .{ .kind = layer.kind, .location = op.location };
             try applyKeybindOp(arena, &keybinds, op.value, origin, layer_index + 1);

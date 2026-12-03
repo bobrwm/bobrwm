@@ -467,6 +467,25 @@ pub const Store = struct {
         return true;
     }
 
+    /// Upstream Niri's single-key toggle: if `wid` is alone in its column,
+    /// stack it into the neighbor column on `side`; if its column already has
+    /// multiple stacked windows, expel `wid` into a new column on `side`.
+    pub fn consumeOrExpelWindow(
+        self: *Store,
+        space_key: SpaceKey,
+        wid: WindowId,
+        side: HorizontalSide,
+        default_width: f64,
+    ) Error!bool {
+        const state = self.spaceState(space_key) orelse return false;
+        const win_slot = self.findWindowInSpace(state, wid) orelse return false;
+        const col_id = self.windows[win_slot].column_id;
+        if (self.columns[col_id].win_count > 1) {
+            return self.expelWindow(space_key, wid, side, default_width);
+        }
+        return self.consumeWindow(space_key, wid, side);
+    }
+
     /// Cycle the width of the column holding `wid` through `presets`.
     pub fn cycleColumnWidth(
         self: *Store,
@@ -1287,6 +1306,12 @@ test "niri consume and expel windows between columns" {
     try t.expect(try store.expelWindow(test_space, 3, .right, 0.5));
     try t.expectEqual(@as(usize, 3), store.columnCount(test_space));
     try t.expectEqual(@as(WindowId, 2), store.neighborInDirection(test_space, 3, .left, false).?);
+
+    // consumeOrExpelWindow toggles: consumes when alone, expels when stacked.
+    try t.expect(try store.consumeOrExpelWindow(test_space, 3, .left, 0.5));
+    try t.expectEqual(@as(usize, 2), store.columnCount(test_space));
+    try t.expect(try store.consumeOrExpelWindow(test_space, 3, .right, 0.5));
+    try t.expectEqual(@as(usize, 3), store.columnCount(test_space));
 }
 
 test "niri cycle width presets and toggle maximize restore saved width" {

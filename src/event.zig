@@ -64,6 +64,8 @@ pub const EventKind = enum(u8) {
     hk_niri_expand_column = 60,
     hk_niri_center_column = 61,
     niri_trackpad_scroll = 62,
+    hk_niri_consume_or_expel_left = 63,
+    hk_niri_consume_or_expel_right = 64,
 };
 
 pub const Event = extern struct {

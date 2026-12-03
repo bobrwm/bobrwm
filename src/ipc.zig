@@ -30,6 +30,7 @@ pub const IpcCommand = union(enum) {
     bsp_rotate: i32,
     niri_consume_window: tiling.niri_layout.HorizontalSide,
     niri_expel_window: tiling.niri_layout.HorizontalSide,
+    niri_consume_or_expel_window: tiling.niri_layout.HorizontalSide,
     niri_cycle_width: bool,
     niri_toggle_maximize_column,
     niri_expand_column,
@@ -68,6 +69,8 @@ pub const IpcCommand = union(enum) {
         if (std.mem.eql(u8, cmd, "niri consume-window-right")) return .{ .niri_consume_window = .right };
         if (std.mem.eql(u8, cmd, "niri expel-window-left")) return .{ .niri_expel_window = .left };
         if (std.mem.eql(u8, cmd, "niri expel-window-right")) return .{ .niri_expel_window = .right };
+        if (std.mem.eql(u8, cmd, "niri consume-or-expel-left")) return .{ .niri_consume_or_expel_window = .left };
+        if (std.mem.eql(u8, cmd, "niri consume-or-expel-right")) return .{ .niri_consume_or_expel_window = .right };
         if (std.mem.eql(u8, cmd, "niri cycle-width")) return .{ .niri_cycle_width = true };
         if (std.mem.eql(u8, cmd, "niri cycle-width-backward")) return .{ .niri_cycle_width = false };
         if (std.mem.eql(u8, cmd, "niri maximize-column")) return .niri_toggle_maximize_column;

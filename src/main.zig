@@ -4114,6 +4114,16 @@ fn handleEvent(ev: *const event_mod.Event) void {
                 .default_width = g_config.niri.default_column_width,
             } }, ctx.workspace.display_id);
         },
+        .hk_niri_consume_or_expel_left, .hk_niri_consume_or_expel_right => {
+            const ctx = focusedLayoutContext() orelse return;
+            if (ctx.layout_kind != .niri) return;
+            dispatchLayoutCommand(.{ .niri_consume_or_expel = .{
+                .space_key = ctx.workspace.key,
+                .window_id = g_state.windowTabLeader(ctx.focused_wid),
+                .side = if (ev.kind == .hk_niri_consume_or_expel_left) .left else .right,
+                .default_width = g_config.niri.default_column_width,
+            } }, ctx.workspace.display_id);
+        },
         .hk_niri_cycle_width, .hk_niri_cycle_width_backward => {
             const ctx = focusedLayoutContext() orelse return;
             if (ctx.layout_kind != .niri) return;
@@ -8204,6 +8214,23 @@ fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
                 return;
             }
             dispatchLayoutCommand(.{ .niri_expel = .{
+                .space_key = ctx.workspace.key,
+                .window_id = g_state.windowTabLeader(ctx.focused_wid),
+                .side = side,
+                .default_width = g_config.niri.default_column_width,
+            } }, ctx.workspace.display_id);
+            ipc.writeResponse(client_fd, "ok\n");
+        },
+        .niri_consume_or_expel_window => |side| {
+            const ctx = focusedLayoutContext() orelse {
+                ipc.writeResponse(client_fd, "err: no focused managed window\n");
+                return;
+            };
+            if (ctx.layout_kind != .niri) {
+                ipc.writeResponse(client_fd, "err: not in niri mode\n");
+                return;
+            }
+            dispatchLayoutCommand(.{ .niri_consume_or_expel = .{
                 .space_key = ctx.workspace.key,
                 .window_id = g_state.windowTabLeader(ctx.focused_wid),
                 .side = side,

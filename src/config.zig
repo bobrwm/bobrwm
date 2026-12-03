@@ -160,6 +160,9 @@ pub const Config = struct {
         var count: usize = 0;
         if (!self.disable_default_keybinds) {
             mergeKeybinds(default_keybinds[0..], table.storage, &count);
+            if (self.layout == .niri) {
+                mergeKeybinds(default_niri_keybinds[0..], table.storage, &count);
+            }
         }
         if (!isDefaultKeybindSlice(self.keybinds)) {
             mergeKeybinds(self.keybinds, table.storage, &count);
@@ -188,6 +191,13 @@ pub const Config = struct {
             if (keybind.action != action or keybind.arg != arg) continue;
             if (has_overrides and self.isTriggerReassigned(keybind)) continue;
             return keybind;
+        }
+        if (self.layout == .niri) {
+            for (default_niri_keybinds) |keybind| {
+                if (keybind.action != action or keybind.arg != arg) continue;
+                if (has_overrides and self.isTriggerReassigned(keybind)) continue;
+                return keybind;
+            }
         }
         return null;
     }
@@ -223,7 +233,8 @@ pub const KeybindTable = struct {
 
     pub fn init(allocator: std.mem.Allocator, config: *const Config) !KeybindTable {
         const configured_count: usize = if (isDefaultKeybindSlice(config.keybinds)) 0 else config.keybinds.len;
-        const defaults_count: usize = if (config.disable_default_keybinds) 0 else default_keybind_count;
+        const niri_defaults_count: usize = if (config.layout == .niri) default_niri_keybinds.len else 0;
+        const defaults_count: usize = if (config.disable_default_keybinds) 0 else default_keybind_count + niri_defaults_count;
         return .{
             .storage = try allocator.alloc(shim.bw_keybind, defaults_count + configured_count),
         };
@@ -331,6 +342,12 @@ pub const Action = enum(u8) {
     niri_expand_column = 60,
     /// In `"niri"` layout, center the focused column in the viewport.
     niri_center_column = 61,
+    /// In `"niri"` layout, stack the focused window into the column to its left
+    /// if it is alone, or expel it into a new column to the left if stacked.
+    niri_consume_or_expel_left = 63,
+    /// In `"niri"` layout, stack the focused window into the column to its right
+    /// if it is alone, or expel it into a new column to the right if stacked.
+    niri_consume_or_expel_right = 64,
 
     // Every Action must map 1:1 to an EventKind (hk_ prefixed).
     comptime {
@@ -353,8 +370,9 @@ pub const next_display_arg: u8 = 0;
 pub const previous_display_arg: u8 = std.math.maxInt(u8);
 
 pub const Keybind = struct {
-    /// Key name: a lowercase letter, a digit, `=`, `-`, `return`, `tab`,
-    /// `space`, `delete`, `escape`, `left`, `right`, `up`, or `down`.
+    /// Key name: a lowercase letter, a digit, `=`, `-`, `[`, `]`, `,`, `.`,
+    /// `return`, `tab`, `space`, `delete`, `escape`, `left`, `right`, `up`, or
+    /// `down`.
     key: []const u8,
     /// Modifiers that must be held with `key`, written before it in
     /// `bobrwm.keymap.set`: `"ctrl+alt+shift+cmd+h"`.
@@ -557,10 +575,23 @@ pub const default_keybinds = blk: {
 
 const default_keybind_count = default_keybinds.len;
 
+/// Additional default keybinds active only when `layout = "niri"`, matching
+/// upstream Niri's `default-config.kdl` with `Mod` = `alt`.
+pub const default_niri_keybinds = [_]Keybind{
+    .{ .key = "r", .mods = .{ .alt = true }, .action = .niri_cycle_width },
+    .{ .key = "f", .mods = .{ .alt = true }, .action = .niri_toggle_maximize_column },
+    .{ .key = "f", .mods = .{ .alt = true, .ctrl = true }, .action = .niri_expand_column },
+    .{ .key = "c", .mods = .{ .alt = true }, .action = .niri_center_column },
+    .{ .key = "[", .mods = .{ .alt = true }, .action = .niri_consume_or_expel_left },
+    .{ .key = "]", .mods = .{ .alt = true }, .action = .niri_consume_or_expel_right },
+    .{ .key = ",", .mods = .{ .alt = true }, .action = .niri_consume_right },
+    .{ .key = ".", .mods = .{ .alt = true }, .action = .niri_expel_right },
+};
+
 // Runs unconditionally at compile time; a bad default fails the build even
 // if nothing in the current compilation references default_keybinds.
 comptime {
-    assertValidTriggers(&default_keybinds);
+    assertValidTriggers(&(default_keybinds ++ default_niri_keybinds));
 }
 
 /// Comptime-only validation: every keybind must use a known key name and a
@@ -926,7 +957,8 @@ pub fn keyNameToCode(name: []const u8) ?u16 {
         .{ "return", 0x24 }, .{ "tab", 0x30 },    .{ "space", 0x31 },
         .{ "delete", 0x33 }, .{ "escape", 0x35 }, .{ "left", 0x7B },
         .{ "right", 0x7C },  .{ "down", 0x7D },   .{ "up", 0x7E },
-        .{ "=", 0x18 },      .{ "-", 0x1B },
+        .{ "=", 0x18 },      .{ "-", 0x1B },      .{ "[", 0x21 },
+        .{ "]", 0x1E },      .{ ",", 0x2B },      .{ ".", 0x2F },
     };
     for (table) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];

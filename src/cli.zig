@@ -242,6 +242,8 @@ const help_text =
     \\  niri consume-window-right  Stack focused window into the right column
     \\  niri expel-window-left     Move focused window into a new left column
     \\  niri expel-window-right    Move focused window into a new right column
+    \\  niri consume-or-expel-left  Consume into or expel to the left column
+    \\  niri consume-or-expel-right Consume into or expel to the right column
     \\  niri cycle-width           Cycle focused column to next width preset
     \\  niri cycle-width-backward  Cycle focused column to previous width preset
     \\  niri maximize-column       Toggle full viewport width for focused column

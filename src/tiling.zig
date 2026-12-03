@@ -92,6 +92,12 @@ pub const Event = union(enum) {
         side: niri_layout.HorizontalSide,
         default_width: f64,
     },
+    niri_consume_or_expel: struct {
+        space_key: SpaceKey,
+        window_id: WindowId,
+        side: niri_layout.HorizontalSide,
+        default_width: f64,
+    },
     niri_cycle_width: struct {
         space_key: SpaceKey,
         window_id: WindowId,
@@ -245,6 +251,13 @@ pub fn reduce(model: *Self, event: Event) ?Effect {
         .niri_expel => |op| {
             const original = model.*;
             _ = model.niri.expelWindow(op.space_key, op.window_id, op.side, op.default_width) catch |err| {
+                model.* = original;
+                return rejectionEffect(op.space_key, op.window_id, err);
+            };
+        },
+        .niri_consume_or_expel => |op| {
+            const original = model.*;
+            _ = model.niri.consumeOrExpelWindow(op.space_key, op.window_id, op.side, op.default_width) catch |err| {
                 model.* = original;
                 return rejectionEffect(op.space_key, op.window_id, err);
             };
