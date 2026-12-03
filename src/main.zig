@@ -7535,6 +7535,7 @@ fn applyNiriScrollTick(display_id: u32, tick: niri_scroll.TickResult) void {
     );
 
     var moves: [tiling.niri_layout.max_windows]skylight.WindowMove = undefined;
+    var dim_frames: [tiling.niri_layout.max_windows]window_mod.Window.Frame = undefined;
     var move_count: usize = 0;
 
     for (g_niri_entries.items) |entry| {
@@ -7549,6 +7550,7 @@ fn applyNiriScrollTick(display_id: u32, tick: niri_scroll.TickResult) void {
         if (@abs(visible.frame.x - entry.frame.x) > 0.25 or @abs(visible.frame.y - entry.frame.y) > 0.25) {
             if (move_count < moves.len) {
                 moves[move_count] = .{ .wid = visible_wid, .x = entry.frame.x, .y = entry.frame.y };
+                dim_frames[move_count] = entry.frame;
                 move_count += 1;
             }
             visible.frame.x = entry.frame.x;
@@ -7557,10 +7559,26 @@ fn applyNiriScrollTick(display_id: u32, tick: niri_scroll.TickResult) void {
         }
     }
 
-    const committed = if (move_count > 0)
-        (if (g_sky) |*sky| sky.batchMoveWindows(moves[0..move_count]) else false)
-    else
-        true;
+    var committed = (move_count == 0);
+    if (move_count > 0) {
+        if (g_sky) |*sky| {
+            if (sky.beginTransaction()) |tx_val| {
+                var tx = tx_val;
+                for (moves[0..move_count]) |m| {
+                    tx.moveWindow(m.wid, m.x, m.y);
+                }
+                if (dim.enabled) {
+                    var dim_batch = dim.Batch.beginBorrowed(tx.ref);
+                    for (moves[0..move_count], dim_frames[0..move_count]) |m, f| {
+                        dim_batch.follow(m.wid, f.x, f.y, f.width, f.height);
+                    }
+                    dim_batch.commit();
+                }
+                tx.commit();
+                committed = true;
+            }
+        }
+    }
 
     // Fallback to quiet per-app AX position writes only if SLSTransaction is unavailable.
     if (!committed) {

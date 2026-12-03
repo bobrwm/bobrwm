@@ -108,10 +108,21 @@ pub fn setSlsOps(ops: ?SlsOps) void {
 pub const Batch = struct {
     api: ?SlsOps,
     tx: ?SlsTransactionRef = null,
+    owns_tx: bool = true,
     primary_top: ?f64 = null,
 
     pub fn begin() Batch {
         return .{ .api = sls_ops };
+    }
+
+    /// Encode overlay updates into a caller-owned `SLSTransaction` so window
+    /// moves and dimming overlays commit atomically on the same vsync frame.
+    pub fn beginBorrowed(tx: SlsTransactionRef) Batch {
+        return .{
+            .api = sls_ops,
+            .tx = tx,
+            .owns_tx = false,
+        };
     }
 
     /// Move an existing overlay inside this batch without re-diffing the
@@ -130,6 +141,10 @@ pub const Batch = struct {
     }
 
     pub fn commit(self: *Batch) void {
+        if (!self.owns_tx) {
+            self.tx = null;
+            return;
+        }
         const tx = self.tx orelse return;
         const api = self.api.?;
         self.tx = null;

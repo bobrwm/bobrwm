@@ -101,6 +101,24 @@ pub const WindowMove = struct {
     y: f64,
 };
 
+/// Scoped WindowServer `SLSTransaction` allowing callers (such as Niri scroll
+/// + dimming overlays) to encode moves across multiple subsystems and commit
+/// them in one atomic vsync frame.
+pub const TransactionScope = struct {
+    ref: TransactionRef,
+    move_fn: TransactionMoveWindowFn,
+    commit_fn: TransactionCommitFn,
+
+    pub fn moveWindow(self: *const TransactionScope, wid: u32, x: f64, y: f64) void {
+        self.move_fn(self.ref, wid, .{ .x = x, .y = y });
+    }
+
+    pub fn commit(self: *TransactionScope) void {
+        self.commit_fn(self.ref, 0);
+        c.CFRelease(self.ref);
+    }
+};
+
 pub const SkyLight = struct {
     mainConnectionID: *const fn () callconv(.c) c_int,
     getWindowBounds: *const fn (c_int, u32, *CGRect) callconv(.c) c_int,
@@ -344,6 +362,20 @@ pub const SkyLight = struct {
             .transactionCommit = self.transactionCommit orelse return null,
             .transactionMoveWindow = self.transactionMoveWindow orelse return null,
             .transactionOrderWindow = self.transactionOrderWindow orelse return null,
+        };
+    }
+
+    /// Open a scoped `SLSTransaction` so callers can batch foreign-window moves
+    /// and owned-overlay updates into a single atomic WindowServer commit.
+    pub fn beginTransaction(self: *const SkyLight) ?TransactionScope {
+        const create = self.transactionCreate orelse return null;
+        const move = self.transactionMoveWindow orelse return null;
+        const commit_fn = self.transactionCommit orelse return null;
+        const tx = create(self.mainConnectionID()) orelse return null;
+        return .{
+            .ref = tx,
+            .move_fn = move,
+            .commit_fn = commit_fn,
         };
     }
 
