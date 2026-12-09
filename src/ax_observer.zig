@@ -882,39 +882,18 @@ fn isObserverCurrent(pid: i32, observer: c.AXObserverRef) bool {
     return g_app_observers[index].observer == observer;
 }
 
-/// Register a window's notifications on the app's background queue instead of
-/// the observer thread. Reuses the window-ID retry context: it already retains
-/// the observer and element, borrows the app's queue, and joins the shutdown
-/// drain, so nothing touches a freed object. Returns false when no context or
-/// queue is available, leaving the caller to register inline.
-fn scheduleWindowRegistration(observer: c.AXObserverRef, element: c.AXUIElementRef, pid: i32) bool {
-    const ctx = acquireWidRetryCtx(observer, element, pid) orelse return false;
+/// Track and register a window whose ID is already known on the app's
+/// background queue instead of the observer thread. Reuses the window-ID retry
+/// path, which registers per-window notifications before it emits
+/// WINDOW_CREATED, so a window that closes right away still reports its
+/// destruction. Without a context the window is dropped, as in
+/// scheduleWidResolutionRetry: during shutdown that is wanted, a queued retry
+/// for the same element still reports it, and pool exhaustion already warns.
+/// Registering inline instead would bring back the stall this avoids.
+fn scheduleWindowRegistration(observer: c.AXObserverRef, element: c.AXUIElementRef, pid: i32) void {
+    const ctx = acquireWidRetryCtx(observer, element, pid) orelse return;
     _ = c.AXUIElementSetMessagingTimeout(ctx.element, setup_timeout_seconds);
-    c.dispatch_async_f(ctx.queue, ctx, registerWindowOnQueue);
-    return true;
-}
-
-/// Runs on the app's background queue: add the window's per-window
-/// notifications without blocking the observer thread.
-fn registerWindowOnQueue(context: ?*anyopaque) callconv(.c) void {
-    const ctx: *WidRetryContext = @ptrCast(@alignCast(context orelse return));
-    if (ctx.queue == null) return;
-
-    const element = ctx.element orelse {
-        releaseWidRetryCtx(ctx);
-        return;
-    };
-    const observer = ctx.observer orelse {
-        releaseWidRetryCtx(ctx);
-        return;
-    };
-    // The app may have been unobserved or replaced while this was queued.
-    if (!isObserverCurrent(ctx.pid, observer)) {
-        releaseWidRetryCtx(ctx);
-        return;
-    }
-    registerWindowAXNotifications(observer, element, ctx.pid);
-    releaseWidRetryCtx(ctx);
+    c.dispatch_async_f(ctx.queue, ctx, retryResolveWid);
 }
 
 fn scheduleWidResolutionRetry(observer: c.AXObserverRef, element: c.AXUIElementRef, pid: i32) void {
@@ -970,15 +949,10 @@ fn axNotificationHandler(
             scheduleWidResolutionRetry(observer, element, pid);
             return;
         }
-        if (!appTrackWindow(pid, wid)) return;
-        // AXObserverAddNotification is synchronous IPC to the app, so run the
-        // registration on the app's background queue: a slow app must not stall
-        // this thread, which serves every app. Tracking and the event stay here
-        // to preserve notification order.
-        if (!scheduleWindowRegistration(observer, element, pid)) {
-            registerWindowAXNotifications(observer, element, pid);
-        }
-        shim.bw_emit_event(shim.BW_EVENT_WINDOW_CREATED, pid, wid);
+        // AXObserverAddNotification is synchronous IPC to the app, so register
+        // on the app's background queue: a slow app must not stall this
+        // thread, which serves every app.
+        scheduleWindowRegistration(observer, element, pid);
         return;
     }
 
