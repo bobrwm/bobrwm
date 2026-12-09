@@ -4358,7 +4358,7 @@ fn completeNativeWorkspaceMove(pending: state_mod.PendingNativeWorkspaceMove) vo
     assertDisplayCoverage();
     retile();
     updateStatusBar();
-    focusWorkspaceWindow(moved_ref);
+    _ = focusWorkspaceWindow(moved_ref);
 }
 
 /// Full reconcile after a topology change: rebuild display/workspace state,
@@ -5567,7 +5567,8 @@ fn nativeGestureTimerFired(context: ?*anyopaque) callconv(.c) void {
 
 fn executeWorkspaceSwitch(workspace_switch: state_mod.WorkspaceSwitchEffect) void {
     updateStatusBar();
-    focusWorkspaceWindow(workspace_switch.target);
+    const landed_wid = focusWorkspaceWindow(workspace_switch.target);
+    if (workspace_switch.land_pointer) landPointer(workspace_switch.target.display_id, landed_wid);
 }
 
 fn observeNativeTopology(epoch: state_mod.Epoch) void {
@@ -7395,26 +7396,53 @@ fn nativeWorkspaceForWindow(wid: u32, display_id: u32) ?state_mod.SpaceRef {
 // Workspace switching
 
 fn switchWorkspace(target_id: u8) void {
-    const previous_display_id = focusedDisplayId();
-    const target_ws = spaceForCommand(previous_display_id, target_id) orelse return;
+    const target_ws = spaceForCommand(focusedDisplayId(), target_id) orelse return;
+    // Leaving the pointer on the old display lets hover focus pull focus
+    // straight back there.
+    const cursor = if (g_config.mouse_follows_display) skylight.cursorLocation() else null;
+    const land_pointer = if (cursor) |point| !rectContains(cg_extra.CGDisplayBounds(target_ws.display_id), point) else false;
     dispatchStateEvent(.{ .request_workspace_switch = .{
         .target = target_ws,
         .at_ms = nativeStateNowMs(),
+        .land_pointer = land_pointer,
     } });
-
-    // The reducer moves display focus synchronously on both switch paths, so
-    // the new display is known here even while a native switch is pending.
-    const display_id = focusedDisplayId();
-    if (g_config.mouse_follows_display and display_id != previous_display_id) {
-        if (!skylight.warpCursorToDisplay(display_id)) {
-            log.debug("cursor warp failed display={d}", .{display_id});
-        }
-    }
 }
 
-/// Focus the remembered (or first available) window on a workspace.
-fn focusWorkspaceWindow(ws: state_mod.SpaceRef) void {
-    if (g_state.native_topology.observedWorkspace(ws.display_id) == null) return;
+/// Move the pointer into the window a switch focused, or to the display center
+/// when the workspace is empty. It stays put when it already rests there.
+fn landPointer(display_id: u32, wid: ?u32) void {
+    const cursor = skylight.cursorLocation() orelse return;
+    const display = cg_extra.CGDisplayBounds(display_id);
+    const window = if (wid) |id| managedWindow(id) else null;
+    const area = if (window) |win| frameRect(win.frame) else display;
+    if (!rectContains(area, cursor)) {
+        // A window can extend past the display edge.
+        const target = if (rectContains(display, rectCenter(area))) rectCenter(area) else rectCenter(display);
+        if (c.CGWarpMouseCursorPosition(target) != c.kCGErrorSuccess) return;
+        g_mouse_move_location = target;
+    }
+    cancelPendingMouseFocus(false, false);
+    g_focus_follows_mouse.assumeHovered(if (window) |win| win.wid else 0);
+}
+
+fn frameRect(frame: window_mod.Window.Frame) c.CGRect {
+    return .{ .origin = .{ .x = frame.x, .y = frame.y }, .size = .{ .width = frame.width, .height = frame.height } };
+}
+
+fn rectCenter(rect: c.CGRect) c.CGPoint {
+    return .{ .x = rect.origin.x + rect.size.width / 2, .y = rect.origin.y + rect.size.height / 2 };
+}
+
+fn rectContains(rect: c.CGRect, point: c.CGPoint) bool {
+    return point.x >= rect.origin.x and point.x < rect.origin.x + rect.size.width and
+        point.y >= rect.origin.y and point.y < rect.origin.y + rect.size.height;
+}
+
+/// Focus the remembered (or first available) window on a workspace and return
+/// the window that received focus.
+fn focusWorkspaceWindow(ws: state_mod.SpaceRef) ?u32 {
+    if (g_state.native_topology.observedWorkspace(ws.display_id) == null) return null;
+    var landed_wid: ?u32 = null;
     var focus_wid = focusedWorkspaceWindow(ws);
     if (focus_wid) |fwid| {
         if (managedWindow(fwid) == null) focus_wid = null;
@@ -7449,6 +7477,7 @@ fn focusWorkspaceWindow(ws: state_mod.SpaceRef) void {
             focusWindow(win.pid, actual_wid);
             recordWorkspaceFocus(ws, fwid);
             observeWindowFocus(win, .keyboard, null);
+            landed_wid = actual_wid;
         }
     }
 
@@ -7460,6 +7489,7 @@ fn focusWorkspaceWindow(ws: state_mod.SpaceRef) void {
             }
         }
     }
+    return landed_wid;
 }
 
 fn moveWindowToWorkspace(target_id: u8) void {

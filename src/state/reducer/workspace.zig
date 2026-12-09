@@ -57,7 +57,7 @@ pub fn reduceWorkspaceSwitchRequest(
 ) void {
     const target = transition.model.space(request.target.key) orelse return;
     if (transition.model.pending_native_workspace_move != null) {
-        transition.model.queued_switch = .{ .target = target };
+        transition.model.queued_switch = .{ .target = target, .land_pointer = request.land_pointer };
         return;
     }
     const active_workspace_id = transition.model.activeWorkspace(target.display_id) orelse return;
@@ -74,13 +74,14 @@ pub fn reduceWorkspaceSwitchRequest(
         );
         transition.model.workspace_topology.focused_display_id = target.display_id;
         pointer_reducer.clearDragPreview(transition);
-        transition.addEffect(.{ .workspace_switch_ready = .{ .target = target } });
+        transition.addEffect(.{ .workspace_switch_ready = .{ .target = target, .land_pointer = request.land_pointer } });
         return;
     }
 
     reduceSwitchRequest(transition, .{
         .target = target,
         .at_ms = request.at_ms,
+        .land_pointer = request.land_pointer,
     });
 }
 
@@ -96,7 +97,7 @@ pub fn reduceSwitchRequest(
         transition.addEffect(.{ .native_switch_rejected = event.target });
         return;
     }
-    const request: SwitchRequest = .{ .target = target };
+    const request: SwitchRequest = .{ .target = target, .land_pointer = event.land_pointer };
 
     if (transition.model.pending_native_workspace_move != null) {
         transition.model.queued_switch = request;
@@ -1202,7 +1203,10 @@ pub fn finishSwitch(
                 focused_followed = true;
             }
             if (!focused_followed and (pending.is_direct or pending.phase == .waiting_for_idle)) {
-                transition.addEffect(.{ .workspace_switch_ready = .{ .target = landed } });
+                transition.addEffect(.{ .workspace_switch_ready = .{
+                    .target = landed,
+                    .land_pointer = pending.request.land_pointer,
+                } });
             }
         }
         return;

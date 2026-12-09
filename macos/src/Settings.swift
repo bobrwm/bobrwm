@@ -727,7 +727,7 @@ private struct GeneralPane: View {
             } header: {
                 Text("Mouse and Trackpad")
             } footer: {
-                Text("Focus follows mouse focuses a window without raising it. Moving the pointer centers it on a display when a workspace switch focuses that display. Swiping uses the horizontal Spaces gesture.")
+                Text("Focus follows mouse focuses a window without raising it. Moving the pointer puts it in the focused window when you switch to a workspace on another display. Swiping uses the horizontal Spaces gesture.")
                     .foregroundStyle(.secondary)
             }
 

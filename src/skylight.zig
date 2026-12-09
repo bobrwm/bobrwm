@@ -482,8 +482,7 @@ pub const SkyLight = struct {
         var topology = self.nativeSpaceTopology() orelse return null;
         defer topology.deinit();
         const plan = topology.switchPlanToId(display_id, target_space_id) orelse return null;
-        // Dock swipes land on the display under the pointer.
-        if (plan.steps > 0 and !warpCursorToDisplay(display_id)) return null;
+        if (plan.steps > 0 and !routeDockSwipeToDisplay(display_id)) return null;
         return .{
             .direction = plan.direction,
             .steps = plan.steps,
@@ -1198,11 +1197,14 @@ fn readU16Big(input: []const u8) u16 {
     return (@as(u16, input[0]) << 8) | input[1];
 }
 
-/// Center the pointer on `display_id` unless it is already there.
-pub fn warpCursorToDisplay(display_id: u32) bool {
-    const cursor_event = cg_extra.CGEventCreate(null) orelse return false;
-    const cursor_location = cg_extra.CGEventGetLocation(cursor_event);
-    c.CFRelease(cursor_event);
+pub fn cursorLocation() ?c.CGPoint {
+    const cursor_event = cg_extra.CGEventCreate(null) orelse return null;
+    defer c.CFRelease(cursor_event);
+    return cg_extra.CGEventGetLocation(cursor_event);
+}
+
+fn routeDockSwipeToDisplay(display_id: u32) bool {
+    const cursor_location = cursorLocation() orelse return false;
 
     var cursor_displays: [1]u32 = undefined;
     var cursor_display_count: u32 = 0;
