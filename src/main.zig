@@ -3347,7 +3347,7 @@ fn handleIpcRequest(request: ipc_transport.Request) void {
     const cmd = request.command();
     log.debug("[trace] ipc recv fd={} bytes={} cmd={s}", .{ request.fd, request.len, cmd });
 
-    var response = ipc.Response.init(g_allocator);
+    var response: ipc.Response = .{};
     defer response.deinit();
 
     ipcDispatch(cmd, &response);
@@ -3357,7 +3357,7 @@ fn handleIpcRequest(request: ipc_transport.Request) void {
     // The writer queue owns the socket now: it writes the response off the
     // main thread and closes the fd, so a client that stops reading cannot
     // stall the drain.
-    g_ipc_transport.submitResponse(request.fd, response.items());
+    g_ipc_transport.submitResponse(request.fd, &response);
 }
 
 fn drainIpcRequests() void {
@@ -7801,9 +7801,7 @@ fn ipcDispatch(cmd: []const u8, response: *ipc.Response) void {
 fn ipcQueryWindows(response: *ipc.Response, format: ipc.IpcCommand.QueryFormat) void {
     const started_ns = nanoTimestamp();
     const ws = activeWorkspace();
-    var out: std.Io.Writer.Allocating = .init(g_allocator);
-    defer out.deinit();
-    const w = &out.writer;
+    const w = response.writer();
     var written: usize = 0;
     const snapshot = workspaceWindows(ws);
 
@@ -7839,17 +7837,14 @@ fn ipcQueryWindows(response: *ipc.Response, format: ipc.IpcCommand.QueryFormat) 
         },
     }
 
-    const payload = out.written();
-    response.write(payload);
+    const payload = response.items();
     const elapsed_ms = @divTrunc(nanoTimestamp() - started_ns, std.time.ns_per_ms);
     log.debug("[trace] query windows rows={} bytes={} elapsed_ms={}", .{ written, payload.len, elapsed_ms });
 }
 
 fn ipcQueryApps(response: *ipc.Response, format: ipc.IpcCommand.QueryFormat) void {
     const started_ns = nanoTimestamp();
-    var out: std.Io.Writer.Allocating = .init(g_allocator);
-    defer out.deinit();
-    const w = &out.writer;
+    const w = response.writer();
 
     var seen_pids: [256]i32 = undefined;
     var seen_count: usize = 0;
@@ -7893,25 +7888,21 @@ fn ipcQueryApps(response: *ipc.Response, format: ipc.IpcCommand.QueryFormat) voi
         w.writeByte('\n') catch {};
     }
 
-    const payload = out.written();
-    response.write(payload);
+    const payload = response.items();
     const elapsed_ms = @divTrunc(nanoTimestamp() - started_ns, std.time.ns_per_ms);
     log.debug("[trace] query apps rows={} unique_pids={} bytes={} elapsed_ms={}", .{ written, seen_count, payload.len, elapsed_ms });
 }
 
 fn ipcQueryWorkspaces(response: *ipc.Response, format: ipc.IpcCommand.QueryFormat) void {
     const started_ns = nanoTimestamp();
-    var out: std.Io.Writer.Allocating = .init(g_allocator);
-    defer out.deinit();
-    const w = &out.writer;
+    const w = response.writer();
 
     switch (format) {
         .text => writeWorkspaceText(w),
         .json => writeWorkspaceJson(w),
     }
 
-    const payload = out.written();
-    response.write(payload);
+    const payload = response.items();
     const elapsed_ms = @divTrunc(nanoTimestamp() - started_ns, std.time.ns_per_ms);
     log.debug("[trace] query workspaces rows={} bytes={} elapsed_ms={}", .{ workspaceCount(), payload.len, elapsed_ms });
 }
@@ -7968,9 +7959,7 @@ fn writeWorkspaceJsonEntry(json: *std.json.Stringify, space: state_mod.SpaceRef)
 }
 
 fn ipcQueryDisplays(response: *ipc.Response, format: ipc.IpcCommand.QueryFormat) void {
-    var out: std.Io.Writer.Allocating = .init(g_allocator);
-    defer out.deinit();
-    const w = &out.writer;
+    const w = response.writer();
 
     switch (format) {
         .text => for (g_displays[0..g_display_count], 0..) |display, slot| {
@@ -8014,8 +8003,6 @@ fn ipcQueryDisplays(response: *ipc.Response, format: ipc.IpcCommand.QueryFormat)
             w.writeByte('\n') catch {};
         },
     }
-
-    response.write(out.written());
 }
 
 fn writeWindowJson(

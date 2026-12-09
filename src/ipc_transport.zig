@@ -24,6 +24,13 @@ const read_poll_slice_ms: i32 = 50;
 /// Rate-limit level-triggered `accept()` retries when the process is out of
 /// file descriptors, avoiding a 100% CPU spin loop.
 const accept_backoff_ns: i64 = 50 * std.time.ns_per_ms;
+/// Total time one reply may spend on the writer queue. Bounds how long a
+/// trickling client holds the lane, and how long `stop` waits on it.
+const write_deadline_ms: i64 = 500;
+/// Replies waiting for or on the writer queue. Past this, a reply is dropped
+/// and its socket closed: the main thread no longer blocks on clients, so
+/// this cap is what keeps stalled clients from piling up sockets and memory.
+const max_pending_responses: u32 = 16;
 
 pub const Request = struct {
     fd: posix.socket_t,
@@ -42,18 +49,27 @@ const WakeFn = *const fn () void;
 /// A response queued for the writer lane. Owns the bytes and the client fd
 /// until the job closes the socket.
 const ResponseJob = struct {
+    transport: *Transport,
     fd: posix.socket_t,
     bytes: []u8,
 };
 
 fn writeAndClose(fd: posix.socket_t, bytes: []const u8) void {
-    ipc.writeResponse(fd, bytes);
+    if (!setNonBlocking(fd, true)) log.warn("IPC client nonblocking mode failed", .{});
+    ipc.writeResponseUntil(fd, bytes, osutil.nanoTimestamp() + write_deadline_ms * std.time.ns_per_ms);
     _ = std.c.close(fd);
 }
 
 fn runResponseJob(context: ?*anyopaque) callconv(.c) void {
     const job: *ResponseJob = @ptrCast(@alignCast(context orelse return));
-    writeAndClose(job.fd, job.bytes);
+    // Once stopping, queued replies only close their sockets, so `stop` waits
+    // for at most the one reply already being written.
+    if (job.transport.stop_requested.load(.acquire)) {
+        _ = std.c.close(job.fd);
+    } else {
+        writeAndClose(job.fd, job.bytes);
+    }
+    _ = job.transport.pending_responses.fetchSub(1, .acq_rel);
     std.heap.c_allocator.free(job.bytes);
     std.heap.c_allocator.destroy(job);
 }
@@ -70,6 +86,7 @@ pub const Transport = struct {
     /// main thread. Null when creation failed; `submitResponse` then writes
     /// synchronously as a fallback.
     writer_queue: c.dispatch_queue_t = null,
+    pending_responses: std.atomic.Value(u32) = .init(0),
     source: c.dispatch_source_t = null,
     cancel_done: c.dispatch_semaphore_t = null,
     stop_requested: std.atomic.Value(bool) = .init(false),
@@ -94,9 +111,10 @@ pub const Transport = struct {
             return error.DispatchQueueFailed;
         errdefer c.dispatch_release(.{ ._dq = dispatch_queue });
 
-        // Default-QoS writer lane: responses are small and fast, but a stalled
-        // client must never compete with UI work for CPU.
-        const writer_queue = c.dispatch_queue_create("com.bobrwm.ipc-writer", null);
+        // Utility QoS: the write only finishes a reply whose command already
+        // ran, so a stalled client must not compete with UI work for CPU.
+        const writer_attr = c.dispatch_queue_attr_make_with_qos_class(null, c.QOS_CLASS_UTILITY, 0);
+        const writer_queue = c.dispatch_queue_create("com.bobrwm.ipc-writer", writer_attr);
         errdefer if (writer_queue) |q| c.dispatch_release(.{ ._dq = q });
 
         const source = c.dispatch_source_create(
@@ -139,9 +157,9 @@ pub const Transport = struct {
             c.dispatch_release(.{ ._dq = dispatch_queue });
             self.dispatch_queue = null;
         }
-        // Drain queued responses so every client socket is written and closed
-        // before the queue is released. A stalled client bounds this wait by
-        // its per-write send timeout.
+        // Wait until every queued socket is closed before releasing the queue.
+        // stop_requested makes queued replies skip their write, so this waits
+        // for at most the reply in progress and its write deadline.
         if (self.writer_queue) |writer_queue| {
             c.dispatch_sync_f(writer_queue, null, drainBarrier);
             c.dispatch_release(.{ ._dq = writer_queue });
@@ -160,24 +178,33 @@ pub const Transport = struct {
         return self.queue.pop();
     }
 
-    /// Write `bytes` to `fd` and close it on the writer queue, taking ownership
-    /// of the socket. Falls back to a synchronous write when the queue is
-    /// unavailable or the job cannot be allocated.
-    pub fn submitResponse(self: *Self, fd: posix.socket_t, bytes: []const u8) void {
+    /// Take the response's bytes and the socket, then write and close it on
+    /// the writer queue. Falls back to a synchronous write when the queue is
+    /// unavailable or allocation fails, and drops the reply when the backlog
+    /// is full.
+    pub fn submitResponse(self: *Self, fd: posix.socket_t, response: *ipc.Response) void {
         const queue = self.writer_queue orelse {
-            writeAndClose(fd, bytes);
+            writeAndClose(fd, response.items());
             return;
         };
+        if (self.pending_responses.fetchAdd(1, .acq_rel) >= max_pending_responses) {
+            _ = self.pending_responses.fetchSub(1, .acq_rel);
+            log.warn("IPC writer backlog full; dropping reply", .{});
+            _ = std.c.close(fd);
+            return;
+        }
         const job = std.heap.c_allocator.create(ResponseJob) catch {
-            writeAndClose(fd, bytes);
+            _ = self.pending_responses.fetchSub(1, .acq_rel);
+            writeAndClose(fd, response.items());
             return;
         };
-        const owned = std.heap.c_allocator.dupe(u8, bytes) catch {
+        const bytes = response.out.toOwnedSlice() catch {
             std.heap.c_allocator.destroy(job);
-            writeAndClose(fd, bytes);
+            _ = self.pending_responses.fetchSub(1, .acq_rel);
+            writeAndClose(fd, response.items());
             return;
         };
-        job.* = .{ .fd = fd, .bytes = owned };
+        job.* = .{ .transport = self, .fd = fd, .bytes = bytes };
         c.dispatch_async_f(queue, job, runResponseJob);
     }
 
@@ -352,7 +379,19 @@ test "transport accepts requests via dispatch read source and stops cleanly" {
     try testing.expectEqualStrings("ok\n", reply[0..read_n]);
 }
 
-test "submitResponse writes and closes the client off the main thread" {
+fn connectTestClient(transport: *Transport, addr: *const posix.sockaddr.un, woken: c.dispatch_semaphore_t) !struct { client: posix.socket_t, request: Request } {
+    const client = std.c.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    if (client < 0) return error.SocketFailed;
+    errdefer _ = std.c.close(client);
+    if (std.c.connect(client, @ptrCast(addr), @sizeOf(posix.sockaddr.un)) != 0) return error.ConnectFailed;
+    const msg = "retile\n";
+    if (std.c.write(client, msg.ptr, msg.len) != msg.len) return error.WriteFailed;
+    _ = std.c.shutdown(client, std.c.SHUT.WR);
+    if (c.dispatch_semaphore_wait(woken, c.dispatch_time(c.DISPATCH_TIME_NOW, 2 * std.time.ns_per_s)) != 0) return error.NotWoken;
+    return .{ .client = client, .request = transport.pop() orelse return error.NoRequest };
+}
+
+test "submitResponse writes the whole reply and closes the client" {
     const testing = std.testing;
     const Probe = struct {
         var woken: c.dispatch_semaphore_t = null;
@@ -367,7 +406,6 @@ test "submitResponse writes and closes the client off the main thread" {
     var path_buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/bobrwm-ipc-write-{d}.sock", .{std.c.getpid()}, 0);
     defer _ = std.c.unlink(path.ptr);
-
     const listener = try openTestSocket(path);
     defer _ = std.c.close(listener.fd);
 
@@ -375,27 +413,86 @@ test "submitResponse writes and closes the client off the main thread" {
     try transport.start(listener.fd, Probe.wake);
     defer transport.stop();
 
-    const client_fd = std.c.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
-    try testing.expect(client_fd >= 0);
-    defer _ = std.c.close(client_fd);
-    try testing.expectEqual(@as(c_int, 0), std.c.connect(client_fd, @ptrCast(&listener.addr), @sizeOf(posix.sockaddr.un)));
+    const pair = try connectTestClient(&transport, &listener.addr, Probe.woken);
+    defer _ = std.c.close(pair.client);
 
-    const msg = "retile\n";
-    try testing.expectEqual(@as(isize, msg.len), std.c.write(client_fd, msg.ptr, msg.len));
-    try testing.expectEqual(@as(c_int, 0), std.c.shutdown(client_fd, std.c.SHUT.WR));
+    // Larger than the socket buffer, so the writer must loop.
+    var response: ipc.Response = .{};
+    defer response.deinit();
+    for (0..64 * 1024) |i| response.write(&.{@as(u8, @truncate(i))});
+    const expected = try testing.allocator.dupe(u8, response.items());
+    defer testing.allocator.free(expected);
+    transport.submitResponse(pair.request.fd, &response);
 
-    const wait_result = c.dispatch_semaphore_wait(Probe.woken, c.dispatch_time(c.DISPATCH_TIME_NOW, 2 * std.time.ns_per_s));
-    try testing.expectEqual(@as(c_long, 0), wait_result);
-    const req = transport.pop() orelse return error.TestUnexpectedResult;
+    var received: std.ArrayList(u8) = .empty;
+    defer received.deinit(testing.allocator);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = try posix.read(pair.client, &buf);
+        if (n == 0) break; // EOF: the writer closed the socket.
+        try received.appendSlice(testing.allocator, buf[0..n]);
+    }
+    try testing.expectEqualSlices(u8, expected, received.items);
+}
 
-    // submitResponse owns the fd: it writes the bytes and closes the socket.
-    transport.submitResponse(req.fd, "ok\n");
+test "stalled clients block neither submitResponse nor stop" {
+    const testing = std.testing;
+    const Probe = struct {
+        var woken: c.dispatch_semaphore_t = null;
 
-    var reply: [16]u8 = undefined;
-    const read_n = try posix.read(client_fd, &reply);
-    try testing.expectEqualStrings("ok\n", reply[0..read_n]);
-    // EOF proves the writer closed the socket after writing.
-    try testing.expectEqual(@as(usize, 0), try posix.read(client_fd, &reply));
+        fn wake() void {
+            _ = c.dispatch_semaphore_signal(woken);
+        }
+    };
+    Probe.woken = c.dispatch_semaphore_create(0);
+    defer c.dispatch_release(.{ ._dsema = Probe.woken });
+
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/bobrwm-ipc-stall-{d}.sock", .{std.c.getpid()}, 0);
+    defer _ = std.c.unlink(path.ptr);
+    const listener = try openTestSocket(path);
+    defer _ = std.c.close(listener.fd);
+
+    var transport: Transport = .{};
+    try transport.start(listener.fd, Probe.wake);
+
+    // None of these clients read. Every reply overflows the socket buffer,
+    // so each write that runs stalls until its deadline.
+    const client_count = max_pending_responses + 4;
+    var clients: [client_count]posix.socket_t = undefined;
+    var fds: [client_count]posix.socket_t = undefined;
+    for (0..client_count) |i| {
+        const pair = try connectTestClient(&transport, &listener.addr, Probe.woken);
+        clients[i] = pair.client;
+        fds[i] = pair.request.fd;
+    }
+    defer for (clients) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const started_ns = osutil.nanoTimestamp();
+    for (fds) |fd| {
+        var response: ipc.Response = .{};
+        defer response.deinit();
+        const chunk: [64]u8 = @splat('x');
+        for (0..256 * 1024 / chunk.len) |_| response.write(&chunk);
+        transport.submitResponse(fd, &response);
+    }
+    const submit_ms = @divTrunc(osutil.nanoTimestamp() - started_ns, std.time.ns_per_ms);
+    try testing.expect(submit_ms < 100);
+
+    // Replies past the backlog cap are dropped: the socket closes unwritten.
+    for (clients[max_pending_responses..]) |client| {
+        var buf: [16]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), try posix.read(client, &buf));
+    }
+
+    // Queued replies skip their write once stopping, so stop waits for the
+    // reply in progress only, not one deadline per stalled client.
+    const stop_started_ns = osutil.nanoTimestamp();
+    transport.stop();
+    const stop_ms = @divTrunc(osutil.nanoTimestamp() - stop_started_ns, std.time.ns_per_ms);
+    try testing.expect(stop_ms < write_deadline_ms + 500);
 }
 
 test "transport returns busy when queue is full and stops promptly with a silent client" {
@@ -463,4 +560,55 @@ test "transport returns busy when queue is full and stops promptly with a silent
     transport.stop();
     const stop_elapsed_ms = @divTrunc(osutil.nanoTimestamp() - stop_start_ns, std.time.ns_per_ms);
     try testing.expect(stop_elapsed_ms < 500);
+}
+
+test "a trickling client loses its reply at the write deadline" {
+    const testing = std.testing;
+    const Probe = struct {
+        var woken: c.dispatch_semaphore_t = null;
+
+        fn wake() void {
+            _ = c.dispatch_semaphore_signal(woken);
+        }
+    };
+    Probe.woken = c.dispatch_semaphore_create(0);
+    defer c.dispatch_release(.{ ._dsema = Probe.woken });
+
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/bobrwm-ipc-trickle-{d}.sock", .{std.c.getpid()}, 0);
+    defer _ = std.c.unlink(path.ptr);
+    const listener = try openTestSocket(path);
+    defer _ = std.c.close(listener.fd);
+
+    var transport: Transport = .{};
+    try transport.start(listener.fd, Probe.wake);
+    defer transport.stop();
+
+    const pair = try connectTestClient(&transport, &listener.addr, Probe.woken);
+    defer _ = std.c.close(pair.client);
+
+    // 1 MiB at 4 KiB per 100ms would take 25s. Each read lands inside the
+    // 250ms send timeout, so only the deadline ends the write.
+    const reply_len = 1024 * 1024;
+    var response: ipc.Response = .{};
+    defer response.deinit();
+    const chunk: [4096]u8 = @splat('z');
+    for (0..reply_len / chunk.len) |_| response.write(&chunk);
+    const started_ns = osutil.nanoTimestamp();
+    transport.submitResponse(pair.request.fd, &response);
+
+    var received: usize = 0;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = try posix.read(pair.client, &buf);
+        if (n == 0) break;
+        received += n;
+        const pause: std.c.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
+        _ = std.c.nanosleep(&pause, null);
+    }
+    const elapsed_ms = @divTrunc(osutil.nanoTimestamp() - started_ns, std.time.ns_per_ms);
+    try testing.expect(received < reply_len);
+    // The deadline plus the send timeout of the last write, plus buffered
+    // bytes still being drained by this reader.
+    try testing.expect(elapsed_ms < 4 * write_deadline_ms);
 }

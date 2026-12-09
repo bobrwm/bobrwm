@@ -8,28 +8,30 @@ const runtime_paths = @import("runtime_paths.zig");
 
 const log = std.log.scoped(.ipc);
 
-/// Accumulates an IPC response on the main thread. The bytes are handed to the
-/// transport's writer queue, which owns the socket write, so a slow or stalled
-/// client never blocks the main-thread drain.
+/// Accumulates an IPC response on the main thread. The transport takes the
+/// buffer and writes it from its writer queue, so a slow or stalled client
+/// never blocks the main-thread drain. Uses the C allocator because the
+/// transport frees the bytes on another thread.
 pub const Response = struct {
-    writer: std.Io.Writer.Allocating,
-
-    pub fn init(allocator: std.mem.Allocator) Response {
-        return .{ .writer = .init(allocator) };
-    }
+    out: std.Io.Writer.Allocating = .init(std.heap.c_allocator),
 
     pub fn deinit(self: *Response) void {
-        self.writer.deinit();
+        self.out.deinit();
     }
 
-    /// Append response bytes. Allocation failure drops the output; a response
-    /// is best-effort and the client sees a closed connection.
+    /// Query handlers format straight into the response through this writer.
+    pub fn writer(self: *Response) *std.Io.Writer {
+        return &self.out.writer;
+    }
+
+    /// Append response bytes. Allocation failure drops these bytes, so the
+    /// client receives a truncated reply.
     pub fn write(self: *Response, bytes: []const u8) void {
-        self.writer.writer.writeAll(bytes) catch {};
+        self.out.writer.writeAll(bytes) catch {};
     }
 
     pub fn items(self: *Response) []const u8 {
-        return self.writer.written();
+        return self.out.written();
     }
 };
 
@@ -263,6 +265,40 @@ pub fn writeResponse(fd: posix.socket_t, data: []const u8) void {
         }
         if (written == 0) return;
         remaining = remaining[@intCast(written)..];
+    }
+}
+
+/// Write `data` to a nonblocking `fd` until it is sent or `deadline_ns`
+/// passes. A blocking write cannot enforce this: macOS restarts SO_SNDTIMEO
+/// each time a reader frees space, so a client that reads a little at a time
+/// holds one large write forever, and MSG_DONTWAIT does not change that on a
+/// blocking Unix socket.
+pub fn writeResponseUntil(fd: posix.socket_t, data: []const u8, deadline_ns: i128) void {
+    std.debug.assert(fd >= 0);
+
+    var remaining = data;
+    while (remaining.len > 0) {
+        const remaining_ns = deadline_ns - osutil.nanoTimestamp();
+        if (remaining_ns <= 0) {
+            log.warn("ipc response abandoned at deadline unsent={d}", .{remaining.len});
+            return;
+        }
+        var poll_fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+        const timeout_ms: i32 = @intCast(@min(@divTrunc(remaining_ns, std.time.ns_per_ms) + 1, std.math.maxInt(i32)));
+        const ready = posix.poll(&poll_fds, timeout_ms) catch return;
+        if (ready == 0) continue;
+
+        const sent = std.c.write(fd, remaining.ptr, remaining.len);
+        if (sent < 0) {
+            switch (posix.errno(sent)) {
+                .AGAIN, .INTR => continue,
+                .PIPE, .CONNRESET => return,
+                else => |err| log.warn("ipc response write failed: {}", .{err}),
+            }
+            return;
+        }
+        if (sent == 0) return;
+        remaining = remaining[@intCast(sent)..];
     }
 }
 
