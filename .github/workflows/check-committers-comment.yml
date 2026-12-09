@@ -1,0 +1,165 @@
+name: Check Committers (PR Comment)
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: check-committers-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  comment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Check PR committers and update comment
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.request
+
+          MARKER = "<!-- check-committers -->"
+          BOT_LOGIN = "github-actions[bot]"
+          PATTERN = re.compile(
+              r"(?i)(?:^|[^a-z0-9])(claude(?:code)?|gpt(?:[0-9]+[a-z]?)?|chatgpt|codex|openai|agy|antigravity|amp)(?:[^a-z0-9]|$)|anthropic\.com|ampcode\.com"
+          )
+          TRAILER_RE = re.compile(
+              r"(?i)^(co-authored-by|signed-off-by|authored-by|committed-by):\s*(.+)$"
+          )
+          NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
+
+          api_url = os.environ["GITHUB_API_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GITHUB_TOKEN"]
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+              event = json.load(f)
+
+          pr_number = int(event["pull_request"]["number"])
+
+
+          def api_request(method, url, payload=None):
+              data = None
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {token}",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "bobrwm-ci",
+              }
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  raw = resp.read().decode("utf-8")
+                  return (json.loads(raw) if raw else None), resp.headers.get("Link", "")
+
+
+          def api_get_all(url):
+              results = []
+              while url:
+                  items, link = api_request("GET", url)
+                  results.extend(items or [])
+                  m = NEXT_LINK_RE.search(link)
+                  url = m.group(1) if m else None
+              return results
+
+
+          def fmt_person(person):
+              person = person or {}
+              return f"{person.get('name', '')} <{person.get('email', '')}>"
+
+
+          def sanitize_line(text):
+              # Collapse newlines/control chars and neutralize triple backticks
+              # so untrusted commit metadata cannot break out of the code fence.
+              cleaned = re.sub(r"[\r\n\t]+", " ", text)
+              cleaned = re.sub(r"[\x00-\x1f\x7f]", "", cleaned)
+              return cleaned.replace("```", "` ` `")
+
+
+          commits = api_get_all(
+              f"{api_url}/repos/{repo}/pulls/{pr_number}/commits?per_page=100"
+          )
+
+          violations = []
+          for item in commits:
+              sha = item.get("sha", "")
+              c = item.get("commit") or {}
+              fields = [
+                  ("author", fmt_person(c.get("author"))),
+                  ("committer", fmt_person(c.get("committer"))),
+              ]
+              for line in (c.get("message") or "").splitlines():
+                  match = TRAILER_RE.match(line.strip())
+                  if match:
+                      fields.append((match.group(1).lower(), match.group(2).strip()))
+              for label, value in fields:
+                  if PATTERN.search(value):
+                      violations.append((sha, label, value))
+
+          comments = api_get_all(
+              f"{api_url}/repos/{repo}/issues/{pr_number}/comments?per_page=100"
+          )
+          existing_id = None
+          for comment in comments:
+              user = (comment.get("user") or {}).get("login")
+              body = comment.get("body") or ""
+              if user == BOT_LOGIN and body.startswith(MARKER):
+                  existing_id = int(comment["id"])
+                  break
+
+          if violations:
+              lines = [
+                  f"{sanitize_line(sha[:12])} [{sanitize_line(label)}]: {sanitize_line(value)}"
+                  for sha, label, value in violations
+              ]
+              body = (
+                  f"{MARKER}\n"
+                  "### Disallowed commit attribution\n\n"
+                  "This pull request contains commits attributed to a disallowed AI coding agent "
+                  "(Claude Code, GPT/OpenAI/Codex, AGY/Antigravity, or Amp) in the author, "
+                  "committer, or commit trailers:\n\n"
+                  "```text\n"
+                  + "\n".join(lines)
+                  + "\n```\n\n"
+                  "Please amend or rebase these commits to remove the disallowed attribution "
+                  "and force-push. This comment will be removed automatically once the commits pass.\n"
+              )
+              if existing_id is not None:
+                  api_request(
+                      "PATCH",
+                      f"{api_url}/repos/{repo}/issues/comments/{existing_id}",
+                      {"body": body},
+                  )
+              else:
+                  api_request(
+                      "POST",
+                      f"{api_url}/repos/{repo}/issues/{pr_number}/comments",
+                      {"body": body},
+                  )
+              print("Disallowed AI agent found in PR commit attribution:", file=sys.stderr)
+              for line in lines:
+                  print(f"  {line}", file=sys.stderr)
+              sys.exit(1)
+
+          if existing_id is not None:
+              api_request(
+                  "DELETE",
+                  f"{api_url}/repos/{repo}/issues/comments/{existing_id}",
+              )
+
+          print(f"Checked {len(commits)} PR commit(s): all authors, committers, and trailers passed.")
+          PY
