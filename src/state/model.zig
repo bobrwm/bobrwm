@@ -177,6 +177,8 @@ pub const SwitchRequest = struct {
     target: SpaceRef,
     /// The window the switch follows, focused once it lands.
     follow_window_id: ?WindowId = null,
+    /// Bring the pointer into the focused window once the switch lands.
+    land_pointer: bool = false,
 };
 
 pub const PendingSwitch = struct {
@@ -450,6 +452,7 @@ pub const DeferredWindowExpiryReason = enum {
 
 pub const WorkspaceSwitchEffect = struct {
     target: SpaceRef,
+    land_pointer: bool = false,
 };
 
 pub const FocusWindowEffect = struct {
@@ -1296,10 +1299,13 @@ pub const Event = union(enum) {
     request_native_switch: struct {
         target: SpaceRef,
         at_ms: TimestampMs,
+        land_pointer: bool = false,
     },
     request_workspace_switch: struct {
         target: SpaceRef,
         at_ms: TimestampMs,
+        /// The shell's choice, so the reducer never reads the cursor or config.
+        land_pointer: bool = false,
     },
     native_space_changed: TimestampMs,
     observation_timer_fired: struct {

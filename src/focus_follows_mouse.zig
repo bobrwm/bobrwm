@@ -184,6 +184,14 @@ pub const State = struct {
         return intent;
     }
 
+    /// The pointer was placed on `window_id` without a mouse event. Treat it as
+    /// hovered, so neither a sample queued before then nor the next nudge
+    /// inside the window hands focus elsewhere.
+    pub fn assumeHovered(self: *State, window_id: u32) void {
+        self.event_window_id = window_id;
+        self.hovered_window_id = window_id;
+    }
+
     pub fn reset(self: *State) void {
         const next_generation = self.next_generation;
         self.* = .{ .next_generation = next_generation };
@@ -289,6 +297,17 @@ test "hover transitions do not consume blocked movement" {
     try std.testing.expectEqual(HoverUpdate.entered, state.updateHover(20, false));
     try std.testing.expectEqual(HoverUpdate.unchanged, state.updateHover(20, false));
     try std.testing.expectEqual(HoverUpdate.left, state.updateHover(0, false));
+}
+
+test "a placed pointer replaces a queued sample and counts as hovered" {
+    var state: State = .{};
+    _ = state.updateHover(10, false);
+    try std.testing.expect(state.queueMouseMove(11));
+
+    state.assumeHovered(30);
+    try std.testing.expectEqual(@as(u32, 30), state.eventWindowId());
+    try std.testing.expectEqual(HoverUpdate.unchanged, state.updateHover(state.eventWindowId(), false));
+    try std.testing.expect(!state.queueMouseMove(30));
 }
 
 test "rearm permits the same hovered target on the next sample" {

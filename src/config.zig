@@ -22,6 +22,9 @@ pub const Config = struct {
     /// Focus a window without raising it when the pointer enters it, including
     /// floating windows and windows excluded from tiling.
     focus_follows_mouse: bool = false,
+    /// Move the pointer into the focused window when switching to a workspace
+    /// on another display.
+    mouse_follows_display: bool = false,
     /// Map a key and modifiers to an action with `bobrwm.keymap.set`, and remove
     /// one with `bobrwm.keymap.del`.
     ///

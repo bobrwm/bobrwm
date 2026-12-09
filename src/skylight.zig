@@ -1197,10 +1197,14 @@ fn readU16Big(input: []const u8) u16 {
     return (@as(u16, input[0]) << 8) | input[1];
 }
 
+pub fn cursorLocation() ?c.CGPoint {
+    const cursor_event = cg_extra.CGEventCreate(null) orelse return null;
+    defer c.CFRelease(cursor_event);
+    return cg_extra.CGEventGetLocation(cursor_event);
+}
+
 fn routeDockSwipeToDisplay(display_id: u32) bool {
-    const cursor_event = cg_extra.CGEventCreate(null) orelse return false;
-    const cursor_location = cg_extra.CGEventGetLocation(cursor_event);
-    c.CFRelease(cursor_event);
+    const cursor_location = cursorLocation() orelse return false;
 
     var cursor_displays: [1]u32 = undefined;
     var cursor_display_count: u32 = 0;

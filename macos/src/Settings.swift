@@ -195,6 +195,7 @@ struct EditableSettings: Equatable {
     var animationBezierY2 = 1.0
     var startAtLogin = false
     var focusFollowsMouse = false
+    var mouseFollowsDisplay = false
     var swipeEnabled = false
     var swipeReversed = false
     var followAppResizes = false
@@ -224,6 +225,7 @@ struct EditableSettings: Equatable {
         animationBezierY2 = raw.animation_bezier_y2
         startAtLogin = raw.start_at_login
         focusFollowsMouse = raw.focus_follows_mouse
+        mouseFollowsDisplay = raw.mouse_follows_display
         swipeEnabled = raw.swipe_enabled
         swipeReversed = raw.swipe_reverse
         followAppResizes = raw.follow_app_resizes
@@ -253,6 +255,7 @@ struct EditableSettings: Equatable {
             animation_bezier_y2: animationBezierY2,
             start_at_login: startAtLogin,
             focus_follows_mouse: focusFollowsMouse,
+            mouse_follows_display: mouseFollowsDisplay,
             swipe_enabled: swipeEnabled,
             swipe_reverse: swipeReversed,
             follow_app_resizes: followAppResizes,
@@ -717,13 +720,14 @@ private struct GeneralPane: View {
 
             Section {
                 Toggle("Focus follows mouse", isOn: $model.settings.focusFollowsMouse)
+                Toggle("Move pointer to focused display", isOn: $model.settings.mouseFollowsDisplay)
                 Toggle("Swipe to switch workspaces", isOn: $model.settings.swipeEnabled)
                 Toggle("Reverse swipe direction", isOn: $model.settings.swipeReversed)
                     .disabled(!model.settings.swipeEnabled)
             } header: {
                 Text("Mouse and Trackpad")
             } footer: {
-                Text("Focus follows mouse focuses a window without raising it. Swiping uses the horizontal Spaces gesture.")
+                Text("Focus follows mouse focuses a window without raising it. Moving the pointer puts it in the focused window when you switch to a workspace on another display. Swiping uses the horizontal Spaces gesture.")
                     .foregroundStyle(.secondary)
             }
 

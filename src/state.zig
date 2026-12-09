@@ -3557,7 +3557,9 @@ test "direct native Space switch observes quickly, hands off focus, and retries 
     const testing = std.testing;
     var model = initializedModel(testTopology(101, null));
 
-    try expectTestEffect(&model, switchRequest(&model, 1, 3, 100), .workspace_transition_started);
+    var request = switchRequest(&model, 1, 3, 100);
+    request.request_native_switch.land_pointer = true;
+    try expectTestEffect(&model, request, .workspace_transition_started);
     const epoch = model.pending_switch.?.epoch;
     var transition = reduceCopy(model, .{ .native_topology_observed = .{
         .topology = &testTopology(101, null),
@@ -3644,6 +3646,7 @@ test "direct native Space switch observes quickly, hands off focus, and retries 
     try testing.expectEqual(std.meta.Tag(Effect).native_switch_completed, std.meta.activeTag(transition.effects[0]));
     try testing.expectEqual(std.meta.Tag(Effect).workspace_switch_ready, std.meta.activeTag(transition.effects[1]));
     try testing.expectEqual(@as(WorkspaceId, 3), transition.effects[1].workspace_switch_ready.target.workspace_id);
+    try testing.expect(transition.effects[1].workspace_switch_ready.land_pointer);
 }
 
 test "direct native Space switch preserves follow-focus target over workspace focus" {
