@@ -882,6 +882,20 @@ fn isObserverCurrent(pid: i32, observer: c.AXObserverRef) bool {
     return g_app_observers[index].observer == observer;
 }
 
+/// Track and register a window whose ID is already known on the app's
+/// background queue instead of the observer thread. Reuses the window-ID retry
+/// path, which registers per-window notifications before it emits
+/// WINDOW_CREATED, so a window that closes right away still reports its
+/// destruction. Without a context the window is dropped, as in
+/// scheduleWidResolutionRetry: during shutdown that is wanted, a queued retry
+/// for the same element still reports it, and pool exhaustion already warns.
+/// Registering inline instead would bring back the stall this avoids.
+fn scheduleWindowRegistration(observer: c.AXObserverRef, element: c.AXUIElementRef, pid: i32) void {
+    const ctx = acquireWidRetryCtx(observer, element, pid) orelse return;
+    _ = c.AXUIElementSetMessagingTimeout(ctx.element, setup_timeout_seconds);
+    c.dispatch_async_f(ctx.queue, ctx, retryResolveWid);
+}
+
 fn scheduleWidResolutionRetry(observer: c.AXObserverRef, element: c.AXUIElementRef, pid: i32) void {
     const ctx = acquireWidRetryCtx(observer, element, pid) orelse return;
     _ = c.AXUIElementSetMessagingTimeout(ctx.element, setup_timeout_seconds);
@@ -930,14 +944,15 @@ fn axNotificationHandler(
     if (isNotification(notification, strings.window_created_notification)) {
         // App-level: wid is 0 in refcon, resolve from the new element.
         _ = _AXUIElementGetWindow(element, &wid);
-        if (wid != 0) {
-            if (!appTrackWindow(pid, wid)) return;
-            registerWindowAXNotifications(observer, element, pid);
-            shim.bw_emit_event(shim.BW_EVENT_WINDOW_CREATED, pid, wid);
+        if (wid == 0) {
+            // CGWindowID not assigned yet — schedule retries.
+            scheduleWidResolutionRetry(observer, element, pid);
             return;
         }
-        // CGWindowID not assigned yet — schedule retries.
-        scheduleWidResolutionRetry(observer, element, pid);
+        // AXObserverAddNotification is synchronous IPC to the app, so register
+        // on the app's background queue: a slow app must not stall this
+        // thread, which serves every app.
+        scheduleWindowRegistration(observer, element, pid);
         return;
     }
 
