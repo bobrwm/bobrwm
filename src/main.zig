@@ -3420,6 +3420,8 @@ fn statusBarSetSettings(settings: *const statusbar.Settings) callconv(.c) bool {
     next.swipe = .{ .enabled = settings.swipe_enabled, .reverse = settings.swipe_reverse };
     next.follow_app_resizes = settings.follow_app_resizes;
     next.auto_reload_config = settings.auto_reload_config;
+    next.menu_bar = std.enums.fromInt(config_mod.MenuBar, settings.menu_bar) orelse
+        return invalidAppSettings();
 
     return saveSettings(paths, &next);
 }
