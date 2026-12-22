@@ -295,7 +295,7 @@ test "later layers win per setting and record where" {
     var lua: Layer = .{ .kind = .lua };
     lua.settings.gaps.inner = .{ .value = 8, .location = .{ .file = "init.lua", .line = 3 } };
     lua.settings.gaps.outer.left = .{ .value = 4, .location = .{ .file = "init.lua", .line = 4 } };
-    lua.settings.layout = .{ .value = .monocle };
+    lua.settings.layout = .{ .value = .dwindle };
     var ui: Layer = .{ .kind = .settings_ui };
     ui.settings.gaps.inner = .{ .value = 12 };
 
@@ -305,7 +305,7 @@ test "later layers win per setting and record where" {
     try std.testing.expectEqual(4, merged.config.gaps.outer.left);
     try std.testing.expectEqual(Kind.lua, merged.origins.gaps.outer.left.kind);
     try std.testing.expectEqual(4, merged.origins.gaps.outer.left.location.line);
-    try std.testing.expectEqual(.monocle, merged.config.layout);
+    try std.testing.expectEqual(.dwindle, merged.config.layout);
     try std.testing.expectEqual(Kind.default, merged.origins.gaps.outer.right.kind);
 }
 

@@ -266,7 +266,7 @@ test "init.lua fills a layer with locations" {
     defer t.arena.deinit();
     try t.run(
         \\bobrwm.settings.set("gaps.inner", 8)
-        \\bobrwm.settings.set{ layout = "monocle", workspace_names = { "term", "web" } }
+        \\bobrwm.settings.set{ layout = "dwindle", workspace_names = { "term", "web" } }
         \\for i = 1, 2 do
         \\  bobrwm.keymap.set("alt+" .. i, "focus_workspace", { workspace = i })
         \\end
@@ -278,7 +278,7 @@ test "init.lua fills a layer with locations" {
     try std.testing.expectEqual(8, s.gaps.inner.?.value);
     try std.testing.expectEqualStrings("init.lua", s.gaps.inner.?.location.file);
     try std.testing.expectEqual(1, s.gaps.inner.?.location.line);
-    try std.testing.expectEqual(.monocle, s.layout.?.value);
+    try std.testing.expectEqual(.dwindle, s.layout.?.value);
     try std.testing.expectEqualStrings("web", s.workspace_names.?.value[1]);
     try std.testing.expectEqual(3, t.layer.keybinds.items.len);
     try std.testing.expectEqual(2, t.layer.keybinds.items[1].value.bind.arg);

@@ -11,6 +11,8 @@ const state_mod = @import("state.zig");
 const event_mod = @import("event.zig");
 const window_mod = @import("window.zig");
 const workspace_mod = @import("workspace.zig");
+const parking = @import("parking.zig");
+const Visibility = @import("visibility.zig");
 const tiling = @import("tiling.zig");
 const ipc = @import("ipc.zig");
 const ipc_transport = @import("ipc_transport.zig");
@@ -40,7 +42,6 @@ const watchdog = @import("watchdog.zig");
 const focus_follows_mouse = @import("focus_follows_mouse.zig");
 const window_readiness = @import("window_readiness.zig");
 const window_server = @import("window_server.zig");
-const spaces_settings = @import("spaces_settings.zig");
 
 extern fn _AXUIElementGetWindow(element: c.AXUIElementRef, wid: *u32) c.AXError;
 
@@ -102,15 +103,7 @@ const mouse_focus_confirmation_ns: i64 = std.time.ns_per_s;
 /// an intermediate topology, so a reconcile this long after the final event
 /// converges on the settled arrangement.
 const display_settle_delay_ms: u64 = 250;
-/// WindowServer lists a created or destroyed Space within ~5ms; past this
-/// the change is treated as failed.
-const native_space_capacity_settle_ms: u64 = 500;
-/// After a failed change, so a Space that WindowServer creates but never
-/// lists cannot pile up more on every retry.
-const native_space_capacity_retry_ms: u64 = 2000;
-/// Startup's wait between capacity steps.
-const native_space_capacity_poll_delay_us: c_uint = 25_000;
-const native_space_topology_poll_interval_ms: u64 = 1000;
+const visibility_poll_interval_ms: u64 = 1000;
 /// Termination notifications can be lost; a missed one keeps a dead app's
 /// windows and observer until this sweep.
 const process_sweep_interval_ms: u64 = 60_000;
@@ -243,23 +236,9 @@ fn updateManagedWindow(window: window_mod.Window) bool {
     return std.meta.eql(updated, window);
 }
 
-fn spaceForCommand(_: u32, workspace_id: u8) ?state_mod.SpaceRef {
-    return g_state.logicalWorkspace(workspace_id);
-}
-
-const WorkspaceWindowSnapshot = struct {
-    window_ids: [state_mod.max_managed_windows]u32 = undefined,
-    count: usize = 0,
-
-    fn items(self: *const WorkspaceWindowSnapshot) []const u32 {
-        return self.window_ids[0..self.count];
-    }
-};
-
-fn workspaceWindows(space: state_mod.SpaceRef) WorkspaceWindowSnapshot {
-    var snapshot: WorkspaceWindowSnapshot = .{};
-    snapshot.count = g_state.workspaceWindowIds(space.key, &snapshot.window_ids).len;
-    return snapshot;
+fn workspaceHasWindows(space: state_mod.SpaceRef) bool {
+    var leaders = g_state.windows.leaders(space.key);
+    return leaders.next() != null;
 }
 
 fn activeWorkspace() state_mod.SpaceRef {
@@ -278,14 +257,10 @@ fn recordWorkspaceFocus(space: state_mod.SpaceRef, wid: u32) void {
     } });
 }
 
-fn nativeStateNowMs() state_mod.TimestampMs {
+fn nowMs() state_mod.TimestampMs {
     const seconds = c.CFAbsoluteTimeGetCurrent();
     if (seconds <= 0) return 0;
     return @intFromFloat(seconds * std.time.ms_per_s);
-}
-
-fn nativeSwitchPending() bool {
-    return g_state.isNativeSwitchPending();
 }
 
 fn workspaceTraversalDirectionFromAction(action: u8) ?WorkspaceTraversalDirection {
@@ -295,18 +270,13 @@ fn workspaceTraversalDirectionFromAction(action: u8) ?WorkspaceTraversalDirectio
 }
 
 fn adjacentWorkspaceId(direction: WorkspaceTraversalDirection) ?u8 {
-    const focused_display_id = focusedDisplayId();
-    const workspace_count = workspaceCount();
-    std.debug.assert(workspace_count > 0);
-    std.debug.assert(workspace_count <= workspace_mod.max_workspaces);
-
-    const base_id = g_state.desiredWorkspace(focused_display_id) orelse activeWorkspaceIdForDisplay(focused_display_id);
-    std.debug.assert(base_id > 0 and base_id <= workspace_count);
-
-    return switch (direction) {
-        .previous => if (base_id > 1) base_id - 1 else null,
-        .next => if (base_id < workspace_count) base_id + 1 else null,
-    };
+    const display = focusedDisplayId();
+    if (!ordinaryDesktop(display)) return null;
+    const target = g_state.adjacentWorkspace(display, switch (direction) {
+        .previous => .previous,
+        .next => .next,
+    }) orelse return null;
+    return target.workspace_id;
 }
 
 fn switchAdjacentWorkspace(direction: WorkspaceTraversalDirection) void {
@@ -315,22 +285,12 @@ fn switchAdjacentWorkspace(direction: WorkspaceTraversalDirection) void {
 
 fn switchAdjacentWorkspaceHandled(direction: WorkspaceTraversalDirection) bool {
     const target_id = adjacentWorkspaceId(direction) orelse return false;
-    switchWorkspace(target_id);
-    return true;
+    return switchWorkspace(target_id);
 }
 
 fn dispatchForHotkeyBinding(binding: shim.bw_keybind) HotkeyDispatch {
     if (workspaceTraversalDirectionFromAction(binding.action)) |direction| {
         _ = adjacentWorkspaceId(direction) orelse {
-            const display_id = focusedDisplayId();
-            log.debug("workspace traversal keyboard boundary direction={s} disposition=pass_through display={d} observed={?d} desired={?d} pending_epoch={?d} queued={?d}", .{
-                @tagName(direction),
-                display_id,
-                g_state.observedWorkspace(display_id),
-                g_state.desiredWorkspace(display_id),
-                if (g_state.pending_switch) |pending| pending.epoch else null,
-                if (g_state.queued_switch) |queued| queued.target.workspace_id else null,
-            });
             return .pass_through;
         };
         return .{ .emit = .{ .kind = binding.action, .arg = 0 } };
@@ -340,8 +300,200 @@ fn dispatchForHotkeyBinding(binding: shim.bw_keybind) HotkeyDispatch {
 }
 
 fn spaceVisible(space: state_mod.SpaceRef) bool {
-    const display = g_state.native_topology.findDisplay(space.display_id) orelse return false;
-    return display.observed_space_id == space.key.id;
+    return ordinaryDesktop(space.display_id) and g_state.activeWorkspace(space.display_id) == space.workspace_id;
+}
+
+// Physical desktops are an eligibility constraint, never a workspace ID.
+var g_desktops: [workspace_mod.max_displays]?u64 = @splat(null);
+
+fn ordinaryDesktop(id: u32) bool {
+    return g_desktops[displayIndexById(id) orelse return false] != null;
+}
+
+fn refreshDesktops() bool {
+    var next: @TypeOf(g_desktops) = @splat(null);
+    if (g_sky.?.nativeSpaceTopology()) |snapshot| {
+        var topology = snapshot;
+        defer topology.deinit();
+        for (g_displays[0..g_display_count], 0..) |display, i| {
+            if (topology.currentSpaceIsOrdinary(display.id) orelse false) next[i] = topology.currentSpaceId(display.id);
+        }
+    }
+    const changed = !std.meta.eql(next, g_desktops);
+    if (changed) {
+        // Native full-screen and desktop changes invalidate pending geometry
+        // samples. Their final bounds are not user resizes of the old desktop.
+        for (g_state.windows.items()) |win| {
+            const space = g_state.space(win.space_key) orelse continue;
+            const slot = displayIndexById(space.display_id) orelse continue;
+            if (next[slot] == g_desktops[slot]) continue;
+            g_animator.cancel(win.window_id);
+            g_state.geometry.suspendLayout(win.window_id);
+        }
+    }
+    g_desktops = next;
+    return changed;
+}
+
+fn configureWorkspaces() void {
+    const order = stableDisplayIndices();
+    var ids: [workspace_mod.max_displays]u32 = undefined;
+    for (order[0..g_display_count], 0..) |slot, i| ids[i] = g_displays[slot].id;
+    g_state.configureWorkspaces(ids[0..g_display_count], workspaceCount());
+    _ = refreshDesktops();
+}
+
+var g_visibility: Visibility = .{};
+var g_rediscover_after_visibility_change = false;
+var g_bounds: [workspace_mod.max_displays]window_mod.Window.Frame = undefined;
+var g_bounds_count: usize = 0;
+
+fn recoverParkedWindows() void {
+    if (g_visibility.journal.len == 0 or g_bounds_count == 0) return;
+    const on_screen = OnScreenWindows.snapshot();
+    var batch: [state_mod.max_managed_windows]ax_writer.Restore = undefined;
+    var count: usize = 0;
+    var i = g_visibility.journal.len;
+    while (i > 0) {
+        i -= 1;
+        const entry = g_visibility.journal.slice()[i];
+        if (!entry.matchesProcess() or !window_server.hasWindow(entry.wid)) {
+            g_visibility.remove(entry.wid);
+            continue;
+        }
+        if (!on_screen.ownedBy(entry.wid, entry.pid)) continue;
+        const actual = liveWindowFrame(entry.wid) orelse continue;
+        if (entry.matchesFootprint(actual)) {
+            const target = parking.reachable(entry.original, g_bounds[0..g_bounds_count]);
+            batch[count] = .{ .pid = entry.pid, .wid = entry.wid, .frame = target };
+            count += 1;
+            continue;
+        }
+        g_visibility.remove(entry.wid);
+    }
+    ax_writer.restoreBatch(batch[0..count]);
+    // Only startup and shutdown join a recovery batch. Give WindowServer one
+    // refresh after the workers verified AX, once for the entire batch.
+    if (count != 0) _ = c.usleep(20_000);
+    for (batch[0..count]) |request| {
+        if (!request.success) continue;
+        if (!framesEqual(liveWindowFrame(request.wid) orelse continue, request.frame)) continue;
+        g_visibility.remove(request.wid);
+        log.debug("recovered parked window wid={d}", .{request.wid});
+    }
+    g_visibility.journal.flush() catch |err| log.warn("parking recovery: {s}", .{@errorName(err)});
+}
+
+const ParkingScope = union(enum) { hidden, switching: state_mod.SpaceRef, moving: u32 };
+
+/// Reserve recovery records for the whole outgoing set before submitting any
+/// AX writes. A tab's shared slot supplies the original after an ID change.
+fn prepareParking(on_screen: *const OnScreenWindows, scope: ParkingScope) !void {
+    if (g_bounds_count == 0 or on_screen.truncated) return error.IncompleteTopology;
+    syncKnownTabs(on_screen);
+    const bounds = g_bounds[0..g_bounds_count];
+    const journal = &g_visibility.journal;
+    var batch = journal.begin();
+    errdefer batch.rollback();
+    var topology: ?skylight.NativeSpaceTopology = null;
+    defer if (topology) |*snapshot| snapshot.deinit();
+    for (g_state.windows.items()) |leader| {
+        if (leader.tab_leader_window_id != leader.window_id) continue;
+        const space = g_state.space(leader.space_key) orelse continue;
+        if (!ordinaryDesktop(space.display_id)) continue;
+        switch (scope) {
+            .switching => |target| if (space.display_id != target.display_id or space.key.eql(target.key) or !spaceVisible(space)) continue,
+            .moving => |id| if (id != leader.window_id) continue,
+            .hidden => if (spaceVisible(space)) continue,
+        }
+        const wid = g_state.windowTabActive(leader.window_id);
+        if (!on_screen.ownedBy(wid, leader.process_id) or g_state.pointer_drag.active_window_id == wid) continue;
+        const actual = liveWindowFrame(wid) orelse return error.MissingBounds;
+        const home = displayIndexById(space.display_id) orelse return error.MissingDisplay;
+        const old = journal.get(wid);
+        if (old) |entry| {
+            if (entry.pid != leader.process_id or !entry.matchesProcess()) return error.StaleWindow;
+            if (entry.matchesFootprint(actual) and parking.safe(actual, home, bounds)) continue;
+        }
+        const target = parking.plan(actual, home, bounds) orelse return error.NoSafeEdge;
+        // An in-flight hide still shows the original position. With no
+        // journal change, the write gate below is enough for routine polls.
+        // Explicit switches and moves must still preflight the desktop.
+        if (scope == .hidden and old != null and std.meta.eql(old.?.parked, target)) continue;
+        if (!onActiveDesktop(wid, &topology)) return error.DesktopChanging;
+        const original = if (old) |entry| entry.original else if (parking.safe(actual, home, bounds)) leader.frame else actual;
+        const entry = parking.entryFor(wid, leader.process_id, original, target) orelse return error.UnknownProcess;
+        try batch.stage(entry);
+    }
+    try batch.commit();
+}
+
+fn reconcileParking() void {
+    if (g_bounds_count == 0) return;
+    if (g_state.windows.count == 0 and g_visibility.journal.len == 0) return;
+    const on_screen = OnScreenWindows.snapshot();
+    prepareParking(&on_screen, .hidden) catch |err| {
+        log.warn("cannot park outgoing workspace: {s}", .{@errorName(err)});
+    };
+    var failed_workspace: ?u8 = null;
+    var topology: ?skylight.NativeSpaceTopology = null;
+    defer if (topology) |*snapshot| snapshot.deinit();
+    // Reveal first. Writes for a given process share its serial AX queue.
+    for ([_]bool{ false, true }) |hide| {
+        var i = g_visibility.journal.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = g_visibility.journal.slice()[i];
+            const wid = entry.wid;
+            const owned = on_screen.ownedBy(wid, entry.pid);
+            // The first pass visits every entry. Only absent windows need a
+            // separate existence check (minimized windows and inactive tabs).
+            if (!hide and (!entry.matchesProcess() or (!owned and !awaitingParkedTab(wid) and !window_server.hasWindow(wid)))) {
+                g_visibility.remove(wid);
+                continue;
+            }
+            const space = managedWindowSpace(wid) orelse {
+                g_visibility.suspendPlacement(wid);
+                continue;
+            };
+            if (!ordinaryDesktop(space.display_id) or !owned or g_state.windowTabActive(wid) != wid) {
+                g_visibility.suspendPlacement(wid);
+                continue;
+            }
+            if (hide == spaceVisible(space)) continue;
+            if (g_state.pointer_drag.active_window_id == wid) continue;
+            const home = displayIndexById(space.display_id) orelse continue;
+            if (hide and !parking.safe(entry.parked, home, g_bounds[0..g_bounds_count])) continue;
+            const leader = managedWindow(g_state.windowTabLeader(wid)) orelse continue;
+            const target = if (hide) entry.parked else clampFrameToDisplay(if (leader.mode == .floating and !leader.is_fullscreen) entry.original else leader.frame, g_displays[home].visible);
+            const now = nowMs();
+            const placement = g_visibility.begin(wid, target, hide, now) orelse continue;
+            const actual = liveWindowFrame(wid) orelse {
+                g_visibility.suspendPlacement(wid);
+                continue;
+            };
+            if (!onActiveDesktop(wid, &topology)) {
+                g_visibility.suspendPlacement(wid);
+                continue;
+            }
+            g_animator.cancel(wid);
+            g_state.geometry.suspendLayout(wid);
+            switch (Visibility.reconcile(placement, entry, actual, home, g_bounds[0..g_bounds_count], now)) {
+                .waiting, .parked => {},
+                .restored => {
+                    g_visibility.remove(wid);
+                    seedObservedFrame(wid, actual);
+                    requestRetileDisplay(space.display_id);
+                },
+                .failed => if (hide) {
+                    failed_workspace = space.workspace_id;
+                },
+            }
+        }
+    }
+    g_visibility.journal.flush() catch |err| log.warn("parking snapshot: {s}", .{@errorName(err)});
+    refreshRolePolling();
+    if (failed_workspace) |id| _ = switchWorkspace(id);
 }
 
 /// A managed window is "visible" for borders/dimming when it is on a visible
@@ -418,17 +570,9 @@ fn pushDimSnapshot() void {
     dim.apply(focused[0..fn_count], g_state.active_process_id orelse 0, entries[0..n]);
 }
 
-/// A display whose visible Space is being replaced still reports the outgoing
-/// Space while WindowServer slides the incoming one in, so overlays there
-/// would cover the wrong windows. Keyed on the native operations rather than
-/// the workspace transition, which also covers re-focusing the current
-/// workspace and lingers through focus acceptance and the settle tail.
 fn isDisplayInTransition(display_id: u32) bool {
-    if (g_state.pending_switch) |pending| {
-        if (pending.request.target.display_id == display_id) return true;
-    }
-    const move = g_state.pendingNativeWorkspaceMove() orelse return false;
-    return move.source.display_id == display_id or move.target.display_id == display_id;
+    const transition = g_state.workspace_transition orelse return false;
+    return transition.target.display_id == display_id;
 }
 
 fn hasSettledDisplay() bool {
@@ -545,7 +689,7 @@ fn markWorkspaceTransitionComplete(reason: WorkspaceTransitionCompletionReason) 
     dispatchStateEvent(.{ .complete_workspace_transition = .{
         .epoch = transition.epoch,
         .reason = reason,
-        .at_ms = nativeStateNowMs(),
+        .at_ms = nowMs(),
     } });
     log.debug("workspace transition marked complete epoch={d} kind={s} workspace={d} display={d} reason={s}", .{
         transition.epoch,
@@ -616,14 +760,14 @@ fn processPendingFocusQueue() void {
 fn observeWindowFocus(win: window_mod.Window, source: FocusEventSource, pending_transition_epoch: ?state_mod.Epoch) void {
     const space = managedWindowSpace(win.wid) orelse return;
     // Native fullscreen focus must not follow the window back to its desktop.
-    if (g_state.native_topology.observedWorkspace(space.display_id) == null) return;
+    if (!ordinaryDesktop(space.display_id)) return;
     dispatchStateEvent(.{ .window_focus_observed = .{
         .process_id = win.pid,
         .window_id = win.wid,
         .source = source,
         .target = space,
         .is_target_visible = spaceVisible(space),
-        .at_ms = nativeStateNowMs(),
+        .at_ms = nowMs(),
         .pending_transition_epoch = pending_transition_epoch,
     } });
 }
@@ -640,8 +784,14 @@ fn switchToWindowWorkspaceIfHidden(win: window_mod.Window, focused_wid: u32, sou
     std.debug.assert(win.wid != 0);
     std.debug.assert(focused_wid != 0);
     const space = managedWindowSpace(win.wid) orelse return;
-    var topology = g_sky.?.nativeSpaceTopology();
-    defer if (topology) |*value| value.deinit();
+    if (!ordinaryDesktop(space.display_id)) return;
+    if (!spaceVisible(space) and !g_state.isWorkspaceTransitionActive()) {
+        if ((source == .ax and !isActiveProcess(win.pid)) or !isInOnScreenWindowList(focused_wid)) return;
+        prepareParking(&OnScreenWindows.snapshot(), .{ .switching = space }) catch |err| {
+            log.warn("follow focus cancelled: {s}", .{@errorName(err)});
+            return;
+        };
+    }
 
     dispatchStateEvent(.{ .follow_focus_observed = .{
         .process_id = win.pid,
@@ -650,8 +800,7 @@ fn switchToWindowWorkspaceIfHidden(win: window_mod.Window, focused_wid: u32, sou
         .source = source,
         .target = space,
         .is_target_visible = spaceVisible(space),
-        .at_ms = nativeStateNowMs(),
-        .space_id = if (topology) |*value| nativeSpaceIdForWindowInTopology(value, focused_wid) else null,
+        .at_ms = nowMs(),
     } });
 }
 
@@ -683,7 +832,8 @@ fn applyDeferredFollowFocus(deferred: ?state_mod.DeferredFollowFocus) void {
         space.workspace_id,
         space.display_id,
     });
-    _ = syncFocusStateForWindowId(focus.window_id, focus.source);
+    // A same-process tab or window switch leaves the PID unchanged.
+    focus_query.request(focus.process_id, .focus_changed);
 }
 
 /// During a workspace transition, AX focus events from non-target
@@ -707,7 +857,6 @@ fn syncFocusStateForWindowId(focused_wid: u32, source: FocusEventSource) bool {
     const win = managedWindow(leader) orelse return false;
     std.debug.assert(win.wid == leader);
     g_last_focused_pid = win.pid;
-    g_last_focused_window_id = focused_wid;
 
     // Window ID is the canonical identity. PID-only notifications are resolved
     // before this point so same-process windows do not overwrite each other.
@@ -716,7 +865,6 @@ fn syncFocusStateForWindowId(focused_wid: u32, source: FocusEventSource) bool {
     const space = managedWindowSpace(win.wid) orelse return false;
     if (shouldRecordWorkspaceFocusForWindow(win)) {
         recordWorkspaceFocus(space, leader);
-        setTilingActive(space.key, focused_wid);
     } else {
         const transition = g_state.workspace_transition.?;
         const target = transition.target;
@@ -1022,8 +1170,8 @@ fn reconcileVisibleFramesFromWindowServer() void {
 
     var window_index: usize = 0;
     while (window_index < g_state.windows.count) : (window_index += 1) {
-        var win = g_state.windows.items()[window_index].snapshot();
-        if (!isVisibleManaged(&win)) continue;
+        const win = g_state.windows.items()[window_index].snapshot();
+        if (!isVisibleManaged(&win) or g_visibility.journal.get(win.wid) != null) continue;
 
         var rect: skylight.CGRect = undefined;
         trace.countSkylight();
@@ -1049,8 +1197,7 @@ fn reconcileVisibleFramesFromWindowServer() void {
             frame.width,
             frame.height,
         });
-        win.frame = frame;
-        _ = updateManagedWindow(win);
+        if (win.mode == .tiled) requestRetileDisplay(managedWindowSpace(win.wid).?.display_id);
     }
 }
 
@@ -1058,7 +1205,7 @@ fn tickWorkspaceTransitionState() void {
     processPendingFocusQueue();
 
     const transition = g_state.workspace_transition orelse return;
-    const at_ms = nativeStateNowMs();
+    const at_ms = nowMs();
     if (at_ms < transition.deadline_at_ms) return;
 
     dispatchStateEvent(.{ .workspace_transition_timer_fired = .{
@@ -1080,40 +1227,6 @@ fn assertDisplayCoverage() void {
 }
 
 fn updateStatusBar() void {
-    const workspace_count = workspaceCount();
-    const summaries = g_state.workspaceSummaries(workspace_count);
-    var process_id_storage: [state_mod.max_managed_windows + max_workspace_application_inventory]i32 = undefined;
-    var workspace_process_id_storage: [state_mod.max_managed_windows]i32 = undefined;
-    var workspace_processes: [workspace_mod.max_workspaces]statusbar.WorkspaceProcesses = undefined;
-    var process_id_count: usize = 0;
-    for (0..workspace_count) |index| {
-        const workspace_id: u8 = @intCast(index + 1);
-        const process_ids = g_state.workspaceProcessIds(
-            workspace_id,
-            &workspace_process_id_storage,
-        );
-        const process_id_start = process_id_count;
-        process_id_count += process_ids.len;
-        std.debug.assert(process_id_count <= process_id_storage.len);
-        @memcpy(process_id_storage[process_id_start..process_id_count], process_ids);
-        for (g_workspace_application_inventory[0..g_workspace_application_inventory_count]) |application| {
-            if (application.workspace_id != workspace_id) continue;
-            if (processManaged(application.process_id)) continue;
-            if (std.mem.findScalar(
-                i32,
-                process_id_storage[process_id_start..process_id_count],
-                application.process_id,
-            ) != null) continue;
-            if (process_id_count == process_id_storage.len) break;
-            process_id_storage[process_id_count] = application.process_id;
-            process_id_count += 1;
-        }
-        workspace_processes[index] = .{
-            .workspace_id = workspace_id,
-            .process_ids = process_id_storage[process_id_start..process_id_count],
-        };
-    }
-
     var active_workspaces: [workspace_mod.max_displays]statusbar.ActiveWorkspace = undefined;
     var active_count: usize = 0;
     for (g_displays[0..g_display_count]) |display| {
@@ -1126,11 +1239,7 @@ fn updateStatusBar() void {
         };
         active_count += 1;
     }
-    statusbar.updateState(
-        summaries[0..workspace_count],
-        active_workspaces[0..active_count],
-        workspace_processes[0..workspace_count],
-    );
+    statusbar.updateState(&g_state, workspaceCount(), active_workspaces[0..active_count]);
 }
 
 /// Rebuilds the current display snapshot from `NSScreen`.
@@ -1153,6 +1262,7 @@ fn displayUuidBytes(display_id: u32) ?[16]u8 {
 /// Single synthetic display for when NSScreen reports none we can manage.
 fn useFallbackDisplay() void {
     const frame = mainDisplayFrame();
+    g_bounds_count = 0;
     g_display_count = 1;
     g_displays[0] = .{
         .id = 1,
@@ -1258,6 +1368,13 @@ fn refreshDisplays() void {
     if (next_count == 0) {
         useFallbackDisplay();
         return;
+    }
+
+    // Even screens without an assigned workspace constrain the parking edges.
+    g_bounds_count = if (next_count == count) count else 0;
+    for (g_displays[0..g_bounds_count], 0..) |display, slot| {
+        const f = display.full;
+        g_bounds[slot] = .{ .x = f.x, .y = f.y, .width = f.w, .height = f.h };
     }
 
     // Every display needs a distinct active workspace (assertDisplayCoverage),
@@ -1380,13 +1497,6 @@ var g_ring_lock: c.os_unfair_lock_s = .{ ._os_unfair_lock_opaque = 0 };
 var g_sky: ?skylight.SkyLight = null;
 var g_allocator: std.mem.Allocator = undefined;
 var g_state: state_mod.Model = .{};
-const max_workspace_application_inventory = 128;
-const WorkspaceApplication = struct {
-    workspace_id: u8,
-    process_id: i32,
-};
-var g_workspace_application_inventory: [max_workspace_application_inventory]WorkspaceApplication = undefined;
-var g_workspace_application_inventory_count: usize = 0;
 var g_state_effect_queue: StateEffectQueue = .{};
 var g_window_removal_queue: WindowRemovalQueue = .{};
 var g_state_effect_drain_active = false;
@@ -1408,36 +1518,8 @@ fn workspaceCount() u8 {
     return count;
 }
 
-fn moveTabGroupToNativeSpace(wid: u32, target: state_mod.SpaceRef) bool {
-    const space_id = target.key.id;
-    const sky = &g_sky.?;
-    if (g_state.windowTabGroup(wid)) |group| {
-        return sky.moveWindowsToNativeSpace(group.members(), space_id);
-    }
-    return sky.moveWindowToNativeSpace(wid, space_id);
-}
-
-fn nativeTabGroupMoveConfirmed(wid: u32, pending: state_mod.PendingNativeWindowMove) ?bool {
-    const sky = &g_sky.?;
-    const target_space_id = pending.target.key.id;
-    const source_space_id = pending.source.key.id;
-    if (g_state.windowTabGroup(wid)) |group| {
-        var checked_count: usize = 0;
-        for (group.members()) |member_wid| {
-            if (managedWindow(member_wid) == null) continue;
-            checked_count += 1;
-            if (!(sky.nativeWindowMoveConfirmed(member_wid, target_space_id, source_space_id) orelse return null)) return false;
-        }
-        return checked_count > 0;
-    }
-    if (managedWindow(wid) == null) return false;
-    return sky.nativeWindowMoveConfirmed(wid, target_space_id, source_space_id);
-}
-
-/// Last focus accepted from either AX or a bobrwm focus request. Window ID is
-/// needed because same-process switches require an Electron-compatible delay.
+/// Same-process switches require an Electron-compatible delay.
 var g_last_focused_pid: i32 = 0;
-var g_last_focused_window_id: u32 = 0;
 /// Compiled keybind table referenced (not copied) by the hotkey event tap.
 /// The caller of bw_set_keybinds owns the storage and must keep it alive for
 /// as long as the event tap can fire; main's KeybindTable guarantees this.
@@ -1445,13 +1527,10 @@ var g_hotkey_bindings: []const shim.bw_keybind = &.{};
 var g_waker_source: std.atomic.Value(c.CFRunLoopSourceRef) = .init(null);
 var g_waker_pending: std.atomic.Value(bool) = .init(false);
 var g_role_poll_source: c.dispatch_source_t = null;
-var g_scheduled_observation: ?state_mod.ObservationTimer = null;
-/// Tags each armed observation fire so a replaced timer's fire can be told apart.
-var g_observation_generation: u32 = 0;
 /// Set when the model changes or focus moves; the drain only snapshots dimming
 /// when it is set, so mouse moves and animation echoes skip the window-list copy.
 var g_dim_dirty: bool = false;
-var g_native_space_topology_poll_source: c.dispatch_source_t = null;
+var g_visibility_poll_source: c.dispatch_source_t = null;
 var g_process_sweep_source: c.dispatch_source_t = null;
 var g_tap_port: c.CFMachPortRef = null;
 var g_swipe_tap_port: c.CFMachPortRef = null;
@@ -1834,14 +1913,13 @@ fn focusWindow(pid: i32, wid: u32) void {
     std.debug.assert(wid > 0);
 
     if (managedWindowSpace(wid)) |space| {
-        if (g_state.native_topology.observedWorkspace(space.display_id) == null) return;
+        if (!spaceVisible(space) or !isInOnScreenWindowList(wid)) return;
     }
 
     const is_same_process = g_last_focused_pid == pid;
     if (!ax_writer.focus(pid, wid, is_same_process)) return;
 
     g_last_focused_pid = pid;
-    g_last_focused_window_id = wid;
 }
 
 /// Carbon PSN lookup. Deprecated since 10.9 but still exported and functional;
@@ -1934,25 +2012,17 @@ fn removeUnmanageableWindow(pid: i32, wid: u32, comptime reason: []const u8) voi
 
 /// Enumerate layer-0 windows for regular applications.
 ///
-/// Runtime discovery stays on-screen-only; startup can request all Spaces and
-/// then validate inactive candidates through AX and SkyLight before adoption.
+/// Only adopt windows from the current desktop, including at startup.
 /// Uses a per-call PID cache to avoid redundant osutil.isRegularApp calls.
 /// Electron apps spawn many XPC helper processes (renderers, GPU process) that
 /// share the CGWindowList but have Prohibited activation policy. Caching the
 /// accept/reject decision per PID avoids an ObjC message send for every window
 /// belonging to the same rejected process.
-fn enumerateWindows(
-    out: []shim.bw_window_info,
-    on_screen_only: bool,
-) BoundedSnapshotResult {
+fn enumerateWindows(out: []shim.bw_window_info) BoundedSnapshotResult {
     if (out.len == 0) return .{ .count = 0, .truncated = true };
     const out_buf = out;
 
-    const scope = if (on_screen_only)
-        cg_extra.kCGWindowListOptionOnScreenOnly
-    else
-        cg_extra.kCGWindowListOptionAll;
-    const options: cg_extra.CGWindowListOption = scope | cg_extra.kCGWindowListExcludeDesktopElements;
+    const options: cg_extra.CGWindowListOption = cg_extra.kCGWindowListOptionOnScreenOnly | cg_extra.kCGWindowListExcludeDesktopElements;
     trace.countWindowList();
     const window_list = cg_extra.CGWindowListCopyWindowInfo(options, cg_extra.kCGNullWindowID) orelse
         return .{ .count = 0, .truncated = false };
@@ -2126,14 +2196,9 @@ fn rolePollTimerTick(context: ?*anyopaque) callconv(.c) void {
     bw_emit_event(shim.BW_EVENT_ROLE_POLL_TICK, 0, 0);
 }
 
-/// Avoid waking the main-thread drain when the polled topology is unchanged.
-fn nativeSpaceTopologyPollTimerTick(context: ?*anyopaque) callconv(.c) void {
+fn visibilityPollTimerTick(context: ?*anyopaque) callconv(.c) void {
     _ = context;
-
-    // Keyboard tab switches emit no notification and still need this heartbeat.
-    if (hasWindowTabGroups() or nativeSpaceTopologyDiverged()) {
-        bw_emit_event(shim.BW_EVENT_NATIVE_TOPOLOGY_POLL_TICK, 0, 0);
-    }
+    bw_emit_event(shim.BW_EVENT_VISIBILITY_POLL_TICK, 0, 0);
 }
 
 fn rebuildTilingStatesForConfig() void {
@@ -2311,17 +2376,17 @@ fn setRolePolling(enabled: bool) void {
     g_role_poll_source = source;
 }
 
-fn setNativeSpaceTopologyPolling(enabled: bool) void {
+fn setVisibilityPolling(enabled: bool) void {
     if (!enabled) {
-        if (g_native_space_topology_poll_source) |source| {
+        if (g_visibility_poll_source) |source| {
             c.dispatch_source_cancel(source);
             c.dispatch_release(.{ ._ds = source });
-            g_native_space_topology_poll_source = null;
+            g_visibility_poll_source = null;
         }
         return;
     }
 
-    if (g_native_space_topology_poll_source != null) return;
+    if (g_visibility_poll_source != null) return;
 
     const source = c.dispatch_source_create(
         cg_extra.DISPATCH_SOURCE_TYPE_TIMER(),
@@ -2329,16 +2394,16 @@ fn setNativeSpaceTopologyPolling(enabled: bool) void {
         0,
         cg_extra.dispatch_get_main_queue(),
     ) orelse return;
-    const interval_ns = native_space_topology_poll_interval_ms * c.NSEC_PER_MSEC;
+    const interval_ns = visibility_poll_interval_ms * c.NSEC_PER_MSEC;
     c.dispatch_source_set_timer(
         source,
         c.dispatch_time(c.DISPATCH_TIME_NOW, @intCast(interval_ns)),
         interval_ns,
         100 * c.NSEC_PER_MSEC,
     );
-    c.dispatch_source_set_event_handler_f(source, nativeSpaceTopologyPollTimerTick);
+    c.dispatch_source_set_event_handler_f(source, visibilityPollTimerTick);
     c.dispatch_resume(.{ ._ds = source });
-    g_native_space_topology_poll_source = source;
+    g_visibility_poll_source = source;
 }
 
 fn setProcessSweep(enabled: bool) void {
@@ -2621,16 +2686,18 @@ fn swipeTapCallback(
         return event;
     }
 
-    const is_our_synthetic = cg_extra.CGEventGetIntegerValueField(event, protocol.Field.source_user_data) ==
-        skylight.dock_swipe_event_marker;
-    if (!is_our_synthetic and cg_extra.CGEventGetIntegerValueField(event, protocol.Field.source_pid) != 0) {
+    if (cg_extra.CGEventGetIntegerValueField(event, protocol.Field.source_pid) != 0) {
         logSwipeEvent(event_type, event, before, null, "foreign_process_event");
         return event;
     }
 
-    const input: state_mod.swipe.Input = if (is_our_synthetic)
-        .synthetic_dock
-    else if (outer_type == protocol.event_type_gesture)
+    // A native fullscreen transition can take the end of this stream away
+    // from us. Don't consume unrelated gestures when the desktop returns.
+    if (!ordinaryDesktop(focusedDisplayId())) {
+        if (before.tracking) _ = reduceSwipeInput(.reset);
+        return event;
+    }
+    const input: state_mod.swipe.Input = if (outer_type == protocol.event_type_gesture)
         .gesture_companion
     else blk: {
         if (cg_extra.CGEventGetIntegerValueField(event, protocol.Field.hid_type) != protocol.hid_type_dock_swipe or
@@ -2687,12 +2754,11 @@ fn logSwipeEvent(
     }
     const target = if (reduction) |value| value.workspace_target else null;
     const display_id = g_state.focusedDisplay();
-    log.debug("swipe event ts_ns={d} type={d} outer={d} pid={d} tag={x} hid={d} motion={d} phase={d} progress={d} vx={d} vy={d} reason={s} lifecycle={s} disposition={s} tracking={}->{} fired={}->{} direction={?s} source={?s} orphan={} boundary={} display={?d} observed={?d} desired={?d} target={?d} target_display={?d} pending_epoch={?d} pending_phase={?s} queued={?d} reverse={} macos={d}", .{
+    log.debug("swipe event ts_ns={d} type={d} outer={d} pid={d} hid={d} motion={d} phase={d} progress={d} vx={d} vy={d} reason={s} lifecycle={s} disposition={s} tracking={}->{} fired={}->{} direction={?s} source={?s} orphan={} boundary={} display={?d} active={?d} target={?d} target_display={?d} reverse={} macos={d}", .{
         cg_extra.CGEventGetTimestamp(event),
         event_type,
         outer_type,
         cg_extra.CGEventGetIntegerValueField(event, protocol.Field.source_pid),
-        cg_extra.CGEventGetIntegerValueField(event, protocol.Field.source_user_data),
         cg_extra.CGEventGetIntegerValueField(event, protocol.Field.hid_type),
         cg_extra.CGEventGetIntegerValueField(event, protocol.Field.motion),
         phase,
@@ -2713,15 +2779,11 @@ fn logSwipeEvent(
             (phase == @backingInt(protocol.Phase.changed) or phase == @backingInt(protocol.Phase.ended) or
                 phase == @backingInt(protocol.Phase.cancelled)),
         result.direction != null and target == null and display_id != null and
-            g_state.desiredWorkspace(display_id.?) != null,
+            g_state.activeWorkspace(display_id.?) != null,
         display_id,
-        if (display_id) |id| g_state.observedWorkspace(id) else null,
-        if (display_id) |id| g_state.desiredWorkspace(id) else null,
+        if (display_id) |id| g_state.activeWorkspace(id) else null,
         if (target) |value| value.workspace_id else null,
         if (target) |value| value.display_id else null,
-        if (g_state.pending_switch) |pending| pending.epoch else null,
-        if (g_state.pending_switch) |pending| @tagName(pending.phase) else null,
-        if (g_state.queued_switch) |queued| queued.target.workspace_id else null,
         g_config.swipe.reverse,
         skylight.macOSMajorVersion(),
     });
@@ -2943,9 +3005,9 @@ fn startCore(config_path_arg: ?[]const u8) !void {
 
     // -- SkyLight --
     g_sky = skylight.SkyLight.init();
-    if (g_sky == null or !g_sky.?.supportsNativeSpaces()) {
-        log.err("required native Space APIs are unavailable", .{});
-        return error.NativeSpacesUnavailable;
+    if (g_sky == null) {
+        log.err("SkyLight observation APIs are unavailable", .{});
+        return error.SkyLightUnavailable;
     }
     if (g_sky.?.transactionOps()) |tx_ops| {
         comptime {
@@ -2970,22 +3032,9 @@ fn startCore(config_path_arg: ?[]const u8) !void {
     g_core_stage = .layout;
     refreshDisplays();
     warmDisplayLinks();
-    if (!waitForNativeSpaceCapacity()) {
-        log.err("could not reconcile Mission Control Space count", .{});
-        return error.NativeSpaceCapacityUnavailable;
-    }
-
-    const primary_id = primaryDisplayId();
-    // Capture WindowServer topology before discovering windows so native Space
-    // membership and the deterministic logical mapping agree from startup.
-    const topology = captureNativeTopology(.native_order) orelse {
-        log.err("could not map configured workspaces to Mission Control Spaces", .{});
-        return error.NativeSpaceMappingUnavailable;
-    };
-    dispatchStateEvent(.{ .initialize_native_topology = .{
-        .topology = &topology,
-        .focused_display_id = primary_id,
-    } });
+    configureWorkspaces();
+    try g_visibility.journal.load();
+    recoverParkedWindows();
 
     // -- Signal transport (handler writes only; cleanup runs on main) --
     try signal_transport.init(requestAppTermination);
@@ -2997,11 +3046,9 @@ fn startCore(config_path_arg: ?[]const u8) !void {
     g_core_stage = .ax_observer;
 
     // -- Discover existing windows and tile --
-    placeHiddenWindowsByRule();
-    captureWorkspaceApplicationInventory();
     // The app frontmost at launch never reports an activation.
     if (frontmostApplicationPid()) |pid| dispatchStateEvent(.{ .app_activated = pid });
-    discoverWindows(.runtime);
+    discoverWindows();
     retileAllDisplays();
 
     // Register runtime ObjC classes (BWObserver / BWLaunchGate) before
@@ -3027,7 +3074,7 @@ fn startCore(config_path_arg: ?[]const u8) !void {
     configureSwipeEventTap(g_config.swipe.enabled);
     setupHotkeyEventTap();
     setMouseEventTapEnabled(g_config.focus_follows_mouse);
-    setNativeSpaceTopologyPolling(true);
+    setVisibilityPolling(true);
     setProcessSweep(true);
     watchdog.start();
     try g_ipc_transport.start(g_ipc.fd, signalWaker);
@@ -3054,7 +3101,6 @@ fn startCore(config_path_arg: ?[]const u8) !void {
     // TODO(zon-migration): remove once config.zon users have migrated.
     warnIfUnmigrated();
     updateStatusBar();
-    spaces_settings.start(if (g_sky) |*sky| sky else null);
 
     // Watch after the status bar exists: reloads update its menu. Startup can
     // no longer fail past this point, so a failed start never leaves sources
@@ -3078,9 +3124,8 @@ fn stopCore() void {
         g_ipc_transport.stop();
     }
     setRolePolling(false);
-    setNativeSpaceTopologyPolling(false);
+    setVisibilityPolling(false);
     setProcessSweep(false);
-    spaces_settings.stop();
     watchdog.stop();
     if (coreReached(.ax_observer)) {
         setMouseEventTapEnabled(false);
@@ -3095,6 +3140,7 @@ fn stopCore() void {
         ax_observer.deinit();
     }
     app_queue.stop();
+    if (coreReached(.layout)) recoverParkedWindows();
     deinitMainRunLoopSources();
     if (coreReached(.workspace_observer)) {
         deinitWorkspaceObservers();
@@ -3146,7 +3192,7 @@ fn drainEvents() void {
     const drain_scope = watchdog.begin("drain", 0, 0);
     defer watchdog.end(drain_scope);
 
-    if (!nativeSwitchPending()) {
+    {
         const tabs_scope = watchdog.begin("refresh tab groups", 0, 0);
         refreshTabGroupActiveTabs();
         watchdog.end(tabs_scope);
@@ -3207,7 +3253,7 @@ fn handleTracedEvent(ev: *const event_mod.Event) void {
     const spent = span.cost();
 
     // Suppress frequent poll ticks only when they did no platform work.
-    const idle_tick = (ev.kind == .role_poll_tick or ev.kind == .native_topology_poll_tick) and
+    const idle_tick = (ev.kind == .role_poll_tick or ev.kind == .visibility_poll_tick) and
         elapsed_us < trace.frame_budget_us and spent.total() == 0;
     if (idle_tick) return;
 
@@ -3248,8 +3294,7 @@ fn recoverFromEventOverflow() void {
     dispatchStateEvent(.{ .geometry = .clear_intents });
 
     _ = sweepProcesses();
-    spaces_settings.forgetLastReading();
-    discoverWindows(.runtime);
+    discoverWindows();
     refreshTabGroupActiveTabs();
     reconcileVisibleFramesFromWindowServer();
 
@@ -3497,7 +3542,7 @@ fn statusBarSwitchToWorkspace(workspace_id: u8) callconv(.c) void {
     if (workspace_id == 0 or workspace_id > workspaceCount()) return;
     const scope = watchdog.begin("menu switch workspace", 0, 0);
     defer watchdog.end(scope);
-    switchWorkspace(workspace_id);
+    _ = switchWorkspace(workspace_id);
 }
 
 fn statusBarQuit() callconv(.c) void {
@@ -3603,15 +3648,7 @@ fn detachWindowTab(window_id: u32) bool {
 }
 
 fn setTabGroupActive(wid: u32) void {
-    const group = g_state.windowTabGroup(wid) orelse return;
-    var observation: state_mod.WindowTabGroupObservation = .{
-        .leader_window_id = group.leader_window_id,
-        .active_window_id = wid,
-    };
-    for (group.members()) |member_window_id| {
-        if (!observation.addMember(member_window_id)) return;
-    }
-    _ = observeWindowTabGroup(&observation);
+    if (g_state.isWindowTabSuppressed(wid)) dispatchStateEvent(.{ .select_window_tab = wid });
 }
 
 fn assignManagedWindowSpace(wid: u32, space: state_mod.SpaceRef) bool {
@@ -3630,31 +3667,10 @@ fn assignManagedWindowSpace(wid: u32, space: state_mod.SpaceRef) bool {
     return true;
 }
 
-fn setTilingActive(space_key: state_mod.SpaceKey, wid: u32) void {
-    const layout_wid = g_state.windowTabLeader(wid);
-    if (!g_state.layout.contains(space_key, layout_wid)) return;
-    dispatchStateEvent(.{ .layout = .{ .set_active = .{
-        .space_key = space_key,
-        .window_id = layout_wid,
-    } } });
-}
-
-const FocusedLayoutContext = struct {
-    focused_wid: u32,
-    focused_win: window_mod.Window,
-    workspace: state_mod.SpaceRef,
-    layout_kind: tiling.LayoutKind,
-};
-
-fn focusedLayoutContext() ?FocusedLayoutContext {
+fn focusedLayoutContext() ?ActionContext {
     const ctx = actionContext() orelse return null;
-    const layout_kind = g_state.layout.layoutKind(ctx.workspace.key) orelse return null;
-    return .{
-        .focused_wid = ctx.focused_wid,
-        .focused_win = ctx.focused_win,
-        .workspace = ctx.workspace,
-        .layout_kind = layout_kind,
-    };
+    if (g_state.layout.layoutKind(ctx.workspace.key) == null) return null;
+    return ctx;
 }
 
 fn clearDragPreview() void {
@@ -3678,11 +3694,6 @@ fn contentFrame(display: shim.bw_frame, outer: config_mod.OuterGaps) window_mod.
 }
 
 fn updateWindowMovePreview(wid: u32) void {
-    if (g_config.layout != .bsp) {
-        clearDragPreview();
-        return;
-    }
-
     const win = managedWindow(wid) orelse {
         clearDragPreview();
         return;
@@ -3701,10 +3712,6 @@ fn updateWindowMovePreview(wid: u32) void {
         return;
     }
 
-    if (g_state.layout.layoutKind(space.key) != .bsp) {
-        clearDragPreview();
-        return;
-    }
     const display_frame = displayContentFrame(space.display_id) orelse {
         clearDragPreview();
         return;
@@ -3780,7 +3787,7 @@ fn handleEvent(ev: *const event_mod.Event) void {
         .app_launched => {
             log.debug("app launched pid={}", .{ev.pid});
             observeProcess(ev.pid);
-            discoverWindows(.runtime);
+            discoverWindows();
             ax_observer.observeApp(ev.pid);
             trackAppLaunchRetry(ev.pid);
             retile();
@@ -3842,9 +3849,12 @@ fn handleEvent(ev: *const event_mod.Event) void {
             if (g_focus_follows_mouse.intent) |intent| {
                 if (intent.window_id == ev.wid) cancelPendingMouseFocus(true, false);
             }
-            // removeWindow only covers managed windows; a window still
-            // waiting on readiness must leave the poll queues too. AX element
-            // lifetime can diverge from the CG window, so confirm first.
+            // Allow one visibility poll for an unseen replacement to surface.
+            if (g_visibility.journal.get(ev.wid) != null and g_state.windowTabGroup(ev.wid) == null) {
+                rememberSuspendedWindow(ev.wid, nowMs() +| visibility_poll_interval_ms);
+            }
+            // AX element lifetime can diverge from the CG window, so confirm
+            // before dropping a candidate still waiting on readiness.
             trace.countWindowList();
             if (!window_server.hasWindow(ev.wid)) {
                 dispatchStateEvent(.{ .window_candidate_destroyed = ev.wid });
@@ -3854,12 +3864,14 @@ fn handleEvent(ev: *const event_mod.Event) void {
         },
         .window_minimized => {
             log.debug("window minimized wid={}", .{ev.wid});
+            rememberSuspendedWindow(ev.wid, 0);
             removeWindow(ev.wid);
             retile();
         },
         .window_deminimized => {
             log.debug("window deminimized wid={}", .{ev.wid});
-            discoverWindows(.runtime);
+            g_rediscover_after_visibility_change = true;
+            discoverWindows();
             retile();
         },
         .display_changed => {
@@ -3868,48 +3880,33 @@ fn handleEvent(ev: *const event_mod.Event) void {
             // retile animates from the final frames.
             g_animator.finishAll();
             display_link.invalidateAll();
-            const at_ms = nativeStateNowMs();
+            const at_ms = nowMs();
             dispatchStateEvent(.{ .display_changed = .{
                 .at_ms = at_ms,
                 .resettle_at_ms = at_ms +| display_settle_delay_ms,
             } });
         },
-        .space_changed => {
-            log.debug("native space changed", .{});
-            dispatchStateEvent(.{ .native_space_changed = nativeStateNowMs() });
+        .space_changed, .visibility_poll_tick => {
+            if (refreshDesktops() or ev.kind == .space_changed or g_rediscover_after_visibility_change) {
+                g_rediscover_after_visibility_change = ev.kind == .space_changed;
+                discoverWindows();
+                retile();
+            }
+            reconcileParking();
         },
         .geometry_resample_due => reconcileDueGeometryObservations(),
-        .workspace_move_observation_due => {
-            if (processDueNativeWorkspaceMoveObservation()) return;
-            // Same rules as the native observation timer: a replaced timer
-            // must not re-arm, and an early fire re-arms.
-            if (ev.wid != g_workspace_move_observation_generation) return;
-            g_scheduled_workspace_move_observation = null;
-            scheduleNativeWorkspaceMoveObservation();
-        },
         .geometry_write_failed => handleGeometryWriteFailed(ev.wid),
         .role_poll_tick => {
+            if (g_visibility.pending()) reconcileParking();
             reconcileDueGeometryObservations();
-            processPendingNativeWindowMoves();
-            _ = processDueNativeWorkspaceMoveObservation();
-            if (processDueNativeStateObservation()) return;
             if (processDueDisplayResettle()) return;
-            if (nativeSwitchPending()) return;
             processPendingRoleWindows();
             processDeferredWindowCandidates();
             processAppLaunchRetries();
             processFocusRetries();
             processPendingFocusQueue();
         },
-        .native_topology_poll_tick => reconcileNativeSpaceTopologyIfNeeded(),
         .process_sweep_due => if (sweepProcesses()) retile(),
-        .spaces_settings_observed => {
-            const reading = spaces_settings.Reading.decode(ev.detail);
-            dispatchStateEvent(.{ .spaces_settings_observed = .{
-                .rearranges_automatically = reading.rearranges_automatically,
-                .displays_share_spaces = reading.displays_share_spaces,
-            } });
-        },
         .focus_retry_observed => dispatchStateEvent(.{ .focus_retry_observed = .{
             .process_id = ev.pid,
             .focused_window_id = ev.wid,
@@ -3927,16 +3924,6 @@ fn handleEvent(ev: *const event_mod.Event) void {
             .focused_window_id = 0,
             .has_answered = false,
         } }),
-        .native_observation_due => {
-            if (processDueNativeStateObservation()) return;
-            // A replaced timer's fire must not re-arm: the current timer already
-            // has its own fire pending, and each re-arm would add another.
-            if (ev.wid != g_observation_generation) return;
-            // GCD's monotonic clock can fire before the wall-clock due time
-            // the model uses; re-arm instead of falling back to the role poll.
-            g_scheduled_observation = null;
-            scheduleNativeObservation();
-        },
         .mouse_down => {
             cancelPendingMouseFocus(true, true);
             dispatchStateEvent(.{ .pointer_down = managedWindowAtPoint(g_mouse_down_location) });
@@ -3974,12 +3961,15 @@ fn handleEvent(ev: *const event_mod.Event) void {
         },
         .app_visibility_changed => {
             // Hidden apps give up their slots and are adopted back when shown.
+            // AppKit can announce unhide before CG has republished the windows.
+            g_rediscover_after_visibility_change = true;
             g_dim_dirty = true;
             requestOffscreenCleanup();
-            discoverWindows(.runtime);
+            discoverWindows();
             retile();
         },
         .window_moved, .window_resized => {
+            if (g_visibility.journal.get(ev.wid) != null) return;
             // Every animation tick sets the AX frame, which echoes back here
             // as moved/resized notifications (once per display refresh per
             // window). Ignore them: reacting would overwrite the stored target
@@ -3999,7 +3989,8 @@ fn handleEvent(ev: *const event_mod.Event) void {
                 ev.wid,
             });
 
-            if (managedWindow(ev.wid) == null) return;
+            const space = managedWindowSpace(ev.wid) orelse return;
+            if (!spaceVisible(space) or !onCurrentDesktop(ev.wid, space.display_id)) return;
             const observed = liveWindowFrame(ev.wid) orelse return;
             dispatchStateEvent(.{ .geometry = .{ .observe = .{
                 .process_id = ev.pid,
@@ -4015,12 +4006,12 @@ fn handleEvent(ev: *const event_mod.Event) void {
         .hk_focus_workspace => {
             const target: u8 = @intCast(ev.wid);
             log.debug("hotkey: focus workspace {}", .{target});
-            switchWorkspace(target);
+            _ = switchWorkspace(target);
         },
         .hk_move_to_workspace => {
             const target: u8 = @intCast(ev.wid);
             log.debug("hotkey: move to workspace {}", .{target});
-            moveWindowToWorkspace(target);
+            _ = moveWindowToWorkspace(target);
         },
         .hk_focus_previous_workspace => switchAdjacentWorkspace(.previous),
         .hk_focus_next_workspace => switchAdjacentWorkspace(.next),
@@ -4034,7 +4025,6 @@ fn handleEvent(ev: *const event_mod.Event) void {
         .hk_swap_down => swapDirection(.down),
         .hk_resize_grow, .hk_resize_shrink => {
             const ctx = focusedLayoutContext() orelse return;
-            if (ctx.layout_kind != .bsp) return;
             dispatchLayoutCommand(.{ .resize_window = .{
                 .space_key = ctx.workspace.key,
                 .window_id = g_state.windowTabLeader(ctx.focused_wid),
@@ -4132,628 +4122,13 @@ fn centerFloatingWindow(wid: u32) void {
 // Window management helpers
 
 fn refreshRolePolling() void {
-    const has_pending = g_state.hasPendingDiscovery() or
-        g_state.hasPendingNativeWindowMoves() or
-        g_state.pendingNativeWorkspaceMove() != null or
+    const has_pending = g_visibility.pending() or g_state.hasPendingDiscovery() or
         g_state.hasDeferredFollowFocus() or
-        g_state.hasScheduledObservation() or
         g_state.isWorkspaceTransitionActive() or
         g_state.hasDisplayResettleScheduled() or
         g_event_overflow_recovery_pending or
         g_state.geometry.hasPendingResamples();
     setRolePolling(has_pending);
-}
-
-fn rollbackNativeWindowMove(wid: u32, pending: state_mod.PendingNativeWindowMove) bool {
-    const win = managedWindow(wid) orelse return true;
-    const current_space = managedWindowSpace(win.wid) orelse return true;
-    if (!current_space.key.eql(pending.target.key)) return true;
-
-    if (g_state.space(pending.source.key) == null) return false;
-    if (g_state.space(pending.target.key) == null) return false;
-    return moveTabGroupToNativeSpace(wid, pending.source);
-}
-
-fn processPendingNativeWindowMoves() void {
-    if (!g_state.hasPendingNativeWindowMoves()) return;
-
-    const snapshot = g_state.pending_native_window_moves;
-    for (snapshot.items()) |pending| {
-        const wid = pending.window_id;
-        const win = managedWindow(wid);
-        const managed = g_state.window(wid);
-        const observation: state_mod.NativeWindowMoveObservation = if (win == null)
-            .window_missing
-        else if (managed == null or !managed.?.space_key.eql(pending.target.key))
-            .ownership_changed
-        else if (nativeTabGroupMoveConfirmed(wid, pending) == true)
-            .confirmed
-        else
-            .pending;
-
-        dispatchStateEvent(.{ .native_window_move_observed = .{
-            .window_id = wid,
-            .epoch = pending.epoch,
-            .observation = observation,
-        } });
-    }
-}
-
-/// Submits every step of the move inside the key press, then reads the
-/// topology right away. WindowServer applies the steps in order within a few
-/// ms, so the move usually lands on that first read.
-fn executeNativeWorkspaceMove(pending: state_mod.PendingNativeWorkspaceMove) void {
-    const succeeded = submitSpaceMoveSteps(pending);
-    if (!succeeded) log.warn("native workspace move: could not submit Space moves", .{});
-    dispatchStateEvent(.{ .native_workspace_move_started = .{
-        .epoch = pending.epoch,
-        .succeeded = succeeded,
-        .at_ms = nativeStateNowMs(),
-    } });
-    _ = processDueNativeWorkspaceMoveObservation();
-}
-
-/// Each display's Spaces in Mission Control order, updated as steps are
-/// submitted so later steps index against where earlier ones put things,
-/// before WindowServer reports them.
-const SpaceOrder = struct {
-    const spaces_max = 32;
-
-    display_ids: [workspace_mod.max_displays]u32 = undefined,
-    space_ids: [workspace_mod.max_displays][spaces_max]u64 = undefined,
-    counts: [workspace_mod.max_displays]usize = @splat(0),
-    display_count: usize = 0,
-
-    fn capture() ?SpaceOrder {
-        var snapshot = g_sky.?.nativeSpaceTopology() orelse return null;
-        defer snapshot.deinit();
-        var self: SpaceOrder = .{};
-        for (g_displays[0..g_display_count]) |display| {
-            const index = self.display_count;
-            self.display_ids[index] = display.id;
-            self.counts[index] = (snapshot.spaceIds(display.id, &self.space_ids[index]) orelse return null).len;
-            self.display_count += 1;
-        }
-        return self;
-    }
-
-    fn locate(self: *const SpaceOrder, space_id: u64) ?struct { display: usize, index: usize } {
-        for (0..self.display_count) |display| {
-            const index = std.mem.indexOfScalar(u64, self.space_ids[display][0..self.counts[display]], space_id) orelse continue;
-            return .{ .display = display, .index = index };
-        }
-        return null;
-    }
-
-    fn displayIndex(self: *const SpaceOrder, display_id: u32) ?usize {
-        return std.mem.indexOfScalar(u32, self.display_ids[0..self.display_count], display_id);
-    }
-
-    fn remove(self: *SpaceOrder, space_id: u64) void {
-        const location = self.locate(space_id) orelse return;
-        const spaces = &self.space_ids[location.display];
-        std.mem.copyForwards(u64, spaces[location.index .. self.counts[location.display] - 1], spaces[location.index + 1 .. self.counts[location.display]]);
-        self.counts[location.display] -= 1;
-    }
-
-    fn insert(self: *SpaceOrder, display: usize, index: usize, space_id: u64) bool {
-        const count = self.counts[display];
-        if (count == spaces_max or index > count) return false;
-        const spaces = &self.space_ids[display];
-        std.mem.copyBackwards(u64, spaces[index + 1 .. count + 1], spaces[index..count]);
-        spaces[index] = space_id;
-        self.counts[display] += 1;
-        return true;
-    }
-};
-
-fn submitSpaceMoveSteps(pending: state_mod.PendingNativeWorkspaceMove) bool {
-    const sky = &g_sky.?;
-    var order = SpaceOrder.capture() orelse return false;
-    var temporary_space_id: ?u64 = null;
-
-    for (pending.stepList()) |step| {
-        switch (step) {
-            .create_temporary => |display_id| {
-                const space_id = sky.createNativeSpace(display_id) orelse return false;
-                temporary_space_id = space_id;
-                const display = order.displayIndex(display_id) orelse return false;
-                if (!order.insert(display, order.counts[display], space_id)) return false;
-            },
-            .destroy_temporary => {
-                const space_id = temporary_space_id orelse return false;
-                if (!sky.destroyNativeSpace(space_id)) return false;
-                order.remove(space_id);
-            },
-            .move_before, .move_after => |placement| {
-                const space_id = resolveSpaceOperand(placement.space, temporary_space_id) orelse return false;
-                const anchor_id = resolveSpaceOperand(placement.anchor, temporary_space_id) orelse return false;
-                order.remove(space_id);
-                const anchor = order.locate(anchor_id) orelse return false;
-                const index = if (step == .move_after) anchor.index + 1 else anchor.index;
-                if (!submitSpaceMove(&order, space_id, anchor.display, index)) return false;
-            },
-            .move_to_end => |placement| {
-                const space_id = resolveSpaceOperand(placement.space, temporary_space_id) orelse return false;
-                order.remove(space_id);
-                const display = order.displayIndex(placement.display_id) orelse return false;
-                if (!submitSpaceMove(&order, space_id, display, order.counts[display])) return false;
-            },
-        }
-    }
-    return true;
-}
-
-fn resolveSpaceOperand(operand: state_mod.SpaceOperand, temporary_space_id: ?u64) ?u64 {
-    return switch (operand) {
-        .space => |space_id| space_id,
-        .temporary => temporary_space_id,
-    };
-}
-
-fn submitSpaceMove(order: *SpaceOrder, space_id: u64, display: usize, index: usize) bool {
-    const display_id = order.display_ids[display];
-    if (!order.insert(display, index, space_id)) return false;
-    log.debug("native workspace move: Space {d} to display {d} index {d}", .{ space_id, display_id, index });
-    return g_sky.?.moveNativeSpace(space_id, display_id, @intCast(index));
-}
-
-/// Read the topology when the model says the pending move is due a check.
-/// Returns true when it read.
-fn processDueNativeWorkspaceMoveObservation() bool {
-    const now_ms = nativeStateNowMs();
-    _ = g_state.dueNativeWorkspaceMoveObservation(now_ms) orelse return false;
-    const pending = g_state.pendingNativeWorkspaceMove().?;
-    const topology = captureNativeTopology(.preserve_space_ids);
-    dispatchStateEvent(.{ .native_workspace_move_observed = .{
-        .epoch = pending.epoch,
-        .topology = if (topology) |*value| value else null,
-        .at_ms = now_ms,
-    } });
-    return true;
-}
-
-var g_scheduled_workspace_move_observation: ?state_mod.ObservationTimer = null;
-var g_workspace_move_observation_generation: u32 = 0;
-
-/// Fire the move's next check at the time the model set. The role poll would
-/// run it up to 100ms late.
-fn scheduleNativeWorkspaceMoveObservation() void {
-    const timer = g_state.nativeWorkspaceMoveObservation() orelse return;
-    if (g_scheduled_workspace_move_observation) |scheduled| {
-        if (std.meta.eql(scheduled, timer)) return;
-    }
-    g_scheduled_workspace_move_observation = timer;
-    g_workspace_move_observation_generation +%= 1;
-
-    const delay_ms = timer.due_at_ms -| nativeStateNowMs();
-    c.dispatch_after_f(
-        c.dispatch_time(c.DISPATCH_TIME_NOW, @intCast(delay_ms * std.time.ns_per_ms)),
-        cg_extra.dispatch_get_main_queue(),
-        @ptrFromInt(g_workspace_move_observation_generation),
-        workspaceMoveObservationTimerFired,
-    );
-}
-
-fn workspaceMoveObservationTimerFired(context: ?*anyopaque) callconv(.c) void {
-    const generation: u32 = @intCast(@intFromPtr(context));
-    bw_emit_event(shim.BW_EVENT_WORKSPACE_MOVE_OBSERVATION_DUE, 0, generation);
-}
-
-fn completeNativeWorkspaceMove(pending: state_mod.PendingNativeWorkspaceMove) void {
-    // The moved workspace keeps its Space, now on the target display.
-    const moved_ref = g_state.space(pending.source.key) orelse return;
-    log.debug("native workspace move landed workspace={d} display={d} elapsed_ms={d}", .{
-        moved_ref.workspace_id,
-        moved_ref.display_id,
-        nativeStateNowMs() -| pending.started_at_ms,
-    });
-
-    assertDisplayCoverage();
-    retile();
-    updateStatusBar();
-    _ = focusWorkspaceWindow(moved_ref);
-}
-
-/// Full reconcile after a topology change: rebuild display/workspace state,
-/// pick up windows, retile, refresh the bar.
-fn reconcileDisplays(cause: state_mod.DisplayReconcileCause) void {
-    if (!reconcileDisplayChange(cause)) return;
-    switch (cause) {
-        .display_change => observeWindowPlacements(.display_changed),
-        .topology_repair => observeWindowPlacements(.topology_changed),
-    }
-    discoverWindows(.runtime);
-    retile();
-    updateStatusBar();
-}
-
-const NativeSpaceCapacity = struct {
-    total_count: u16,
-    /// An excess Space that is safe to destroy, if any. Excess Spaces that are
-    /// occupied, current, or bound to a workspace stay as unnumbered extras.
-    excess_space_id: ?u64,
-
-    /// Whether the Space count needs creating or removing a Space.
-    fn needsRepair(self: NativeSpaceCapacity, required_count: u16, now_ms: state_mod.TimestampMs) bool {
-        if (self.total_count < required_count) return true;
-        // A Space that failed to go waits out the cooldown, so it does not
-        // rerun reconciliation on every topology poll.
-        const is_cooling_down = now_ms < g_native_space_capacity_retry_at_ms;
-        return self.total_count > required_count and self.excess_space_id != null and !is_cooling_down;
-    }
-};
-
-fn nativeSpaceCapacity() ?NativeSpaceCapacity {
-    var snapshot = g_sky.?.nativeSpaceTopology() orelse return null;
-    defer snapshot.deinit();
-
-    return nativeSpaceCapacityFromSnapshot(&snapshot);
-}
-
-fn nativeSpaceCapacityFromSnapshot(snapshot: *const skylight.NativeSpaceTopology) ?NativeSpaceCapacity {
-    var total: u16 = 0;
-    var remaining_required: u16 = workspaceCount();
-    var permitted_counts: [workspace_mod.max_displays]u16 = undefined;
-    const display_indices = stableDisplayIndices();
-    for (display_indices[0..g_display_count], 0..) |display_index, order_index| {
-        const display = g_displays[display_index];
-        const count: u16 = snapshot.ordinarySpaceCount(display.id) orelse return null;
-        total = std.math.add(u16, total, count) catch return null;
-
-        const later_display_count: u16 = @intCast(g_display_count - order_index - 1);
-        if (remaining_required <= later_display_count) return null;
-        const permitted_count = @min(count, remaining_required - later_display_count);
-        remaining_required -= permitted_count;
-        permitted_counts[order_index] = permitted_count;
-    }
-    if (total <= workspaceCount()) return .{ .total_count = total, .excess_space_id = null };
-
-    var occupied: ?OccupiedNativeSpaces = null;
-    for (display_indices[0..g_display_count], 0..) |display_index, order_index| {
-        const display_id = g_displays[display_index].id;
-        if (removableExcessSpace(snapshot, display_id, permitted_counts[order_index], &occupied)) |space_id| {
-            return .{ .total_count = total, .excess_space_id = space_id };
-        }
-    }
-    return .{ .total_count = total, .excess_space_id = null };
-}
-
-/// Destroying a Space makes macOS pile its windows onto another one, merging
-/// two workspaces, and destroying a bound Space renumbers its workspace. Only
-/// an empty, unbound Space past the display's share goes; the last ordinal
-/// first, so Mission Control order of the rest is untouched.
-fn removableExcessSpace(
-    snapshot: *const skylight.NativeSpaceTopology,
-    display_id: u32,
-    permitted_count: u16,
-    occupied: *?OccupiedNativeSpaces,
-) ?u64 {
-    const count = snapshot.ordinarySpaceCount(display_id) orelse return null;
-    if (count <= permitted_count) return null;
-    const current_space_id = snapshot.currentSpaceId(display_id) orelse return null;
-
-    var ordinal: u8 = count;
-    while (ordinal > 0) : (ordinal -= 1) {
-        const space_id = snapshot.ordinarySpaceIdAtOrdinal(display_id, ordinal) orelse return null;
-        if (space_id == current_space_id) continue;
-        if (g_state.space(.{ .id = space_id }) != null) continue;
-        if (occupied.* == null) occupied.* = OccupiedNativeSpaces.snapshot() orelse return null;
-        if (occupied.*.?.contains(space_id)) continue;
-        return space_id;
-    }
-    return null;
-}
-
-/// Native Spaces holding at least one real window, including windows on
-/// inactive Spaces and minimized ones, which would spill if their Space went.
-/// One batched Space query covers every window: this runs on each topology
-/// poll while an extra Space is kept. A window on every Space marks them all
-/// occupied, which only keeps an extra Space around. BobrWM's own windows do
-/// not count: dim overlays join every Space, so counting them would keep
-/// every extra Space forever. Neither do macOS's WindowManager windows, which
-/// sit on every empty Space while Mission Control is open.
-const OccupiedNativeSpaces = struct {
-    space_ids: [256]u64 = undefined,
-    count: usize = 0,
-
-    /// Null when the window list is unavailable or too large to trust; callers
-    /// then treat every Space as occupied.
-    fn snapshot() ?OccupiedNativeSpaces {
-        const options: cg_extra.CGWindowListOption = cg_extra.kCGWindowListOptionAll | cg_extra.kCGWindowListExcludeDesktopElements;
-        trace.countWindowList();
-        const list = cg_extra.CGWindowListCopyWindowInfo(options, cg_extra.kCGNullWindowID) orelse return null;
-        defer c.CFRelease(@ptrCast(list));
-
-        var wids: [skylight.space_query_window_capacity]u32 = undefined;
-        var wid_count: usize = 0;
-        const own_pid = std.c.getpid();
-        const window_manager_name = c.CFStringCreateWithCString(null, "WindowManager", c.kCFStringEncodingUTF8) orelse return null;
-        defer c.CFRelease(@ptrCast(window_manager_name));
-        const total = c.CFArrayGetCount(list);
-        std.debug.assert(total >= 0);
-        var i: c.CFIndex = 0;
-        while (i < total) : (i += 1) {
-            const info: c.CFDictionaryRef = @ptrCast(c.CFArrayGetValueAtIndex(list, i) orelse continue);
-            if (!cgWindowInfoVisible(info)) continue;
-
-            var owner_pid: i32 = 0;
-            if (c.CFDictionaryGetValue(info, cg_extra.kCGWindowOwnerPID)) |owner_ref| {
-                _ = c.CFNumberGetValue(@ptrCast(owner_ref), c.kCFNumberSInt32Type, &owner_pid);
-            }
-            if (owner_pid == own_pid) continue;
-            if (c.CFDictionaryGetValue(info, cg_extra.kCGWindowOwnerName)) |owner_name| {
-                if (c.CFEqual(owner_name, @ptrCast(window_manager_name)) != 0) continue;
-            }
-
-            var layer: i32 = 0;
-            if (c.CFDictionaryGetValue(info, cg_extra.kCGWindowLayer)) |layer_ref| {
-                _ = c.CFNumberGetValue(@ptrCast(layer_ref), c.kCFNumberSInt32Type, &layer);
-            }
-            if (layer != 0) continue;
-
-            var bounds: c.CGRect = std.mem.zeroes(c.CGRect);
-            if (c.CFDictionaryGetValue(info, cg_extra.kCGWindowBounds)) |bounds_ref| {
-                _ = c.CGRectMakeWithDictionaryRepresentation(@ptrCast(bounds_ref), &bounds);
-            }
-            if (bounds.size.width < 1 or bounds.size.height < 1) continue;
-
-            const wid_ref = c.CFDictionaryGetValue(info, cg_extra.kCGWindowNumber) orelse continue;
-            var wid: u32 = 0;
-            if (c.CFNumberGetValue(@ptrCast(wid_ref), c.kCFNumberSInt32Type, &wid) == 0) continue;
-            if (wid_count == wids.len) return null;
-            wids[wid_count] = wid;
-            wid_count += 1;
-        }
-
-        var self: OccupiedNativeSpaces = .{};
-        self.count = g_sky.?.spaceIdsForWindows(wids[0..wid_count], &self.space_ids) orelse return null;
-        return self;
-    }
-
-    fn contains(self: *const OccupiedNativeSpaces, space_id: u64) bool {
-        return std.mem.findScalar(u64, self.space_ids[0..self.count], space_id) != null;
-    }
-};
-
-const NativeSpaceCapacityStep = enum { ready, pending, failed };
-
-/// A Space create or destroy that WindowServer has not listed yet.
-const NativeSpaceCapacityChange = struct {
-    space_id: u64,
-    is_create: bool,
-    /// Ordinary Space count before the change.
-    before_count: u16,
-    deadline_ms: state_mod.TimestampMs,
-};
-
-var g_native_space_capacity_change: ?NativeSpaceCapacityChange = null;
-var g_native_space_capacity_retry_at_ms: state_mod.TimestampMs = 0;
-
-/// Take one step toward the configured Space count without waiting on
-/// WindowServer: confirm the change in flight, or start the next one.
-/// Callers retry on `.pending`; display reconciliation does so through its
-/// resettle timer. Only missing Spaces hold reconciliation back: an extra
-/// Space is not bound to a workspace, so failing to remove it is not fatal.
-fn stepNativeSpaceCapacity() NativeSpaceCapacityStep {
-    const now_ms = nativeStateNowMs();
-    const capacity = nativeSpaceCapacity() orelse {
-        // A snapshot can fail while WindowServer applies the change.
-        const change = g_native_space_capacity_change orelse return .failed;
-        return if (now_ms < change.deadline_ms) .pending else .failed;
-    };
-
-    if (g_native_space_capacity_change) |change| {
-        const has_landed = if (change.is_create)
-            capacity.total_count > change.before_count
-        else
-            capacity.total_count < change.before_count;
-        if (!has_landed) {
-            if (now_ms < change.deadline_ms) return .pending;
-
-            log.warn("native Space {s} did not reach WindowServer space={d} before={d} available={d} required={d}", .{
-                if (change.is_create) "creation" else "removal",
-                change.space_id,
-                change.before_count,
-                capacity.total_count,
-                workspaceCount(),
-            });
-            g_native_space_capacity_change = null;
-            g_native_space_capacity_retry_at_ms = now_ms +| native_space_capacity_retry_ms;
-            return if (change.is_create) .failed else .ready;
-        }
-
-        log.info("{s} Mission Control Space space={d} available={d}", .{
-            if (change.is_create) "created" else "removed",
-            change.space_id,
-            capacity.total_count,
-        });
-        g_native_space_capacity_change = null;
-    }
-
-    const required_count: u16 = workspaceCount();
-    const is_cooling_down = now_ms < g_native_space_capacity_retry_at_ms;
-    if (capacity.total_count < required_count) {
-        if (is_cooling_down) return .pending;
-
-        const display_id = primaryDisplayId();
-        const space_id = g_sky.?.createNativeSpace(display_id) orelse {
-            log.warn("native Space creation failed display={d} required={d} available={d}", .{ display_id, required_count, capacity.total_count });
-            g_native_space_capacity_retry_at_ms = now_ms +| native_space_capacity_retry_ms;
-            return .failed;
-        };
-        startNativeSpaceCapacityChange(space_id, true, capacity.total_count, now_ms);
-        return .pending;
-    }
-
-    if (capacity.total_count > required_count and !is_cooling_down) {
-        const space_id = capacity.excess_space_id orelse {
-            log.debug("keeping excess Mission Control Spaces required={d} available={d}", .{ required_count, capacity.total_count });
-            return .ready;
-        };
-        if (!g_sky.?.destroyNativeSpace(space_id)) {
-            log.warn("native Space removal failed space={d}", .{space_id});
-            g_native_space_capacity_retry_at_ms = now_ms +| native_space_capacity_retry_ms;
-            return .ready;
-        }
-        startNativeSpaceCapacityChange(space_id, false, capacity.total_count, now_ms);
-        return .pending;
-    }
-
-    return .ready;
-}
-
-fn startNativeSpaceCapacityChange(space_id: u64, is_create: bool, before_count: u16, now_ms: state_mod.TimestampMs) void {
-    std.debug.assert(g_native_space_capacity_change == null);
-    g_native_space_capacity_change = .{
-        .space_id = space_id,
-        .is_create = is_create,
-        .before_count = before_count,
-        .deadline_ms = now_ms +| native_space_capacity_settle_ms,
-    };
-}
-
-/// Startup only: nothing else runs on the main thread yet, and workspaces
-/// cannot be mapped until the Spaces exist.
-fn waitForNativeSpaceCapacity() bool {
-    while (true) {
-        switch (stepNativeSpaceCapacity()) {
-            .ready => return true,
-            .failed => return false,
-            .pending => _ = c.usleep(native_space_capacity_poll_delay_us),
-        }
-    }
-}
-
-/// Read only; reconciliation rechecks before mutating state.
-fn nativeSpaceTopologyDiverged() bool {
-    if (nativeSwitchPending()) return false;
-    if (g_state.hasPendingNativeWindowMoves()) return false;
-    if (g_state.pendingNativeWorkspaceMove() != null) return false;
-    if (g_state.isWorkspaceTransitionActive()) return false;
-    if (g_state.hasDisplayResettleScheduled()) return false;
-
-    const sky = g_sky orelse return false;
-    var snapshot = sky.nativeSpaceTopology() orelse return false;
-    defer snapshot.deinit();
-
-    const capacity = nativeSpaceCapacityFromSnapshot(&snapshot) orelse return false;
-    if (capacity.needsRepair(workspaceCount(), nativeStateNowMs())) return true;
-
-    const topology = nativeTopologyFromSnapshot(&snapshot, .preserve_space_ids) orelse return false;
-    return !g_state.native_topology.eql(&topology);
-}
-
-fn reconcileNativeSpaceTopologyIfNeeded() void {
-    if (nativeSwitchPending()) return;
-    if (g_state.hasPendingNativeWindowMoves()) return;
-    if (g_state.pendingNativeWorkspaceMove() != null) return;
-    if (g_state.isWorkspaceTransitionActive()) return;
-    if (g_state.hasDisplayResettleScheduled()) return;
-
-    // Capacity and topology must describe the same WindowServer observation.
-    var snapshot = g_sky.?.nativeSpaceTopology() orelse return;
-    defer snapshot.deinit();
-    const capacity = nativeSpaceCapacityFromSnapshot(&snapshot) orelse return;
-    if (capacity.needsRepair(workspaceCount(), nativeStateNowMs())) {
-        log.debug("native Space count changed required={d} available={d}", .{
-            workspaceCount(),
-            capacity.total_count,
-        });
-        // Display reconciliation repairs the count a step at a time and
-        // retries through its resettle timer until it lands.
-        reconcileDisplays(.topology_repair);
-        return;
-    }
-
-    const topology = nativeTopologyFromSnapshot(&snapshot, .preserve_space_ids) orelse return;
-    if (g_state.native_topology.eql(&topology)) return;
-
-    log.debug("native Space topology changed", .{});
-    reconcileDisplays(.topology_repair);
-}
-
-fn captureNativeTopology(mapping: state_mod.NativeTopologyMapping) ?state_mod.NativeTopology {
-    const sky = &g_sky.?;
-    var snapshot = sky.nativeSpaceTopology() orelse {
-        log.warn("native topology: WindowServer snapshot unavailable", .{});
-        return null;
-    };
-    defer snapshot.deinit();
-
-    return nativeTopologyFromSnapshot(&snapshot, mapping);
-}
-
-fn nativeTopologyFromSnapshot(snapshot: *const skylight.NativeSpaceTopology, mapping: state_mod.NativeTopologyMapping) ?state_mod.NativeTopology {
-    var observation: state_mod.NativeTopologyObservation = .{};
-    var captured_space_count: u16 = 0;
-    const display_indices = stableDisplayIndices();
-    for (display_indices[0..g_display_count]) |display_index| {
-        const display = g_displays[display_index];
-        const observed_space_id = snapshot.currentSpaceId(display.id) orelse {
-            log.warn("native topology: current Space unavailable display={d}", .{display.id});
-            return null;
-        };
-        const available_count = snapshot.ordinarySpaceCount(display.id) orelse {
-            log.warn("native topology: ordinary Space count unavailable display={d}", .{display.id});
-            return null;
-        };
-        const captured_count = @min(available_count, state_mod.max_spaces_per_display);
-        if (captured_count == 0) {
-            log.warn("native topology: display has no ordinary Spaces display={d}", .{display.id});
-            return null;
-        }
-        captured_space_count += captured_count;
-
-        var observed_display: state_mod.NativeDisplayObservation = .{
-            .display_id = display.id,
-            .observed_space_id = observed_space_id,
-            .space_count = captured_count,
-        };
-        var ordinal: u8 = 1;
-        while (ordinal <= captured_count) : (ordinal += 1) {
-            observed_display.space_ids[ordinal - 1] = snapshot.ordinarySpaceIdAtOrdinal(display.id, ordinal) orelse {
-                log.warn("native topology: Space unavailable display={d} ordinal={d}", .{ display.id, ordinal });
-                return null;
-            };
-        }
-        const current_is_ordinary = snapshot.currentSpaceIsOrdinary(display.id) orelse return null;
-        if (current_is_ordinary and std.mem.indexOfScalar(u64, observed_display.space_ids[0..captured_count], observed_space_id) == null) {
-            log.warn("native topology: observed Space outside managed range display={d} space={d} ordinary_count={d} captured_count={d} limit={d} captured_space_ids={any}", .{
-                display.id,
-                observed_space_id,
-                available_count,
-                captured_count,
-                state_mod.max_spaces_per_display,
-                observed_display.space_ids[0..captured_count],
-            });
-            return null;
-        }
-        observation.addDisplay(observed_display);
-    }
-    if (captured_space_count < workspaceCount()) {
-        log.warn("native topology: configured workspaces exceed ordinary Spaces configured={d} available={d}", .{
-            workspaceCount(),
-            captured_space_count,
-        });
-        return null;
-    }
-
-    const topology = state_mod.mapNativeTopology(
-        observation,
-        &g_state.native_topology,
-        &g_state.workspace_topology,
-        &g_state.spaces,
-        workspaceCount(),
-        primaryDisplayId(),
-        mapping,
-    ) orelse {
-        log.warn("native topology: workspace mapping failed mapping={s} configured={d} captured={d} displays={d} primary_display={d}", .{
-            @tagName(mapping), workspaceCount(), captured_space_count, observation.display_count, primaryDisplayId(),
-        });
-        return null;
-    };
-    return topology;
 }
 
 fn dispatchStateEvent(event: state_mod.Event) void {
@@ -4795,29 +4170,7 @@ fn drainStateEffects() void {
         executeWindowRemoved(removal);
     }
     refreshRolePolling();
-    scheduleNativeObservation();
-    scheduleNativeWorkspaceMoveObservation();
     hideTransitioningDim();
-}
-
-/// Fire the native observation at its due time. The role poll would run it
-/// up to 100ms late, and a switch re-observes every 50ms until it lands, so
-/// that lag lands on every hop of a queued switch.
-fn scheduleNativeObservation() void {
-    const timer = g_state.observation_timer orelse return;
-    if (g_scheduled_observation) |scheduled| {
-        if (std.meta.eql(scheduled, timer)) return;
-    }
-    g_scheduled_observation = timer;
-    g_observation_generation +%= 1;
-
-    const delay_ms = timer.due_at_ms -| nativeStateNowMs();
-    c.dispatch_after_f(
-        c.dispatch_time(c.DISPATCH_TIME_NOW, @intCast(delay_ms * std.time.ns_per_ms)),
-        cg_extra.dispatch_get_main_queue(),
-        @ptrFromInt(g_observation_generation),
-        nativeObservationTimerFired,
-    );
 }
 
 /// Wake for the trailing sample instead of waiting for the next role poll,
@@ -4859,28 +4212,9 @@ fn handleGeometryWriteFailed(wid: u32) void {
     _ = updateManagedWindow(win);
 }
 
-fn nativeObservationTimerFired(context: ?*anyopaque) callconv(.c) void {
-    const generation: u32 = @intCast(@intFromPtr(context));
-    bw_emit_event(shim.BW_EVENT_NATIVE_OBSERVATION_DUE, 0, generation);
-}
-
 fn executeStateEffect(effect: state_mod.Effect) void {
     switch (effect) {
-        .switch_native_space => |value| executeNativeSwitch(value),
-        .cancel_native_gesture => |direction| {
-            if (!skylight.postDockSwipe(.ended, direction, 0)) log.warn("native gesture cancellation failed", .{});
-        },
-        .post_native_gesture => |value| executeNativeGesture(value),
-        .schedule_native_gesture => |epoch| scheduleNativeGesture(epoch),
-        .observe_native_topology => |epoch| observeNativeTopology(epoch),
-        .native_switch_completed => |value| completeNativeSwitch(value.space, value.epoch),
-        .native_switch_failed => |value| failNativeSwitch(value),
-        .native_topology_changed => reconcileObservedNativeTopology(),
         .workspace_switch_ready => |workspace_switch| executeWorkspaceSwitch(workspace_switch),
-        .native_switch_rejected => |space| log.warn("native workspace switch rejected display={d} workspace={d}", .{
-            space.display_id,
-            space.workspace_id,
-        }),
         .window_catalog_rejected => |rejection| log.warn("window catalog rejected wid={d} reason={s}", .{
             rejection.window_id,
             @tagName(rejection.reason),
@@ -4889,69 +4223,9 @@ fn executeStateEffect(effect: state_mod.Effect) void {
         .request_pending_role_readiness => unreachable, // Run at dispatch, see dispatchStateEvent.
         .workspace_transition_started => |transition| executeWorkspaceTransitionStarted(transition),
         .workspace_transition_settled => |settlement| executeWorkspaceTransitionSettled(settlement),
-        .move_native_window => |pending| executeNativeWindowMove(pending),
-        .retry_native_window_move => |pending| retryNativeWindowMove(pending),
-        .rollback_native_window_move => |pending| executeNativeWindowMoveRollback(pending),
-        .native_window_move_confirmed => |pending| log.debug("native window move: confirmed wid={d} workspace={d}", .{
-            pending.window_id,
-            pending.target.workspace_id,
-        }),
-        .native_window_move_cancelled => |pending| log.debug("native window move: cancelled wid={d} workspace={d}", .{
-            pending.window_id,
-            pending.target.workspace_id,
-        }),
-        .native_window_move_rolled_back => |pending| completeNativeWindowMoveRollback(pending),
-        .native_window_move_rollback_deferred => |pending| log.warn("native window move: rollback deferred wid={d} source={d} target={d}", .{
-            pending.window_id,
-            pending.source.workspace_id,
-            pending.target.workspace_id,
-        }),
-        .native_window_move_rejected => |request| log.warn("native window move: tracking rejected wid={d} source={d} target={d}", .{
-            request.window_id,
-            request.source.workspace_id,
-            request.target.workspace_id,
-        }),
-        .move_native_workspace_spaces => |pending| executeNativeWorkspaceMove(pending),
-        .native_workspace_move_completed => |pending| completeNativeWorkspaceMove(pending),
-        .focus_followed_window => |focus| {
-            log.debug("focus followed window wid={d} pid={d}", .{ focus.window_id, focus.process_id });
-            focusWindow(focus.process_id, focus.window_id);
-        },
-        .place_native_window => |placement| {
-            g_adoption_on_screen = null;
-            log.debug("native window placement wid={d} -> workspace={d} space={d}", .{
-                placement.window_id,
-                placement.target.workspace_id,
-                placement.target.key.id,
-            });
-            if (!moveTabGroupToNativeSpace(placement.window_id, placement.target)) {
-                log.warn("native window placement failed wid={d}", .{placement.window_id});
-            }
-        },
-        .hide_native_spaces => |hidden| {
-            if (!g_sky.?.hideNativeSpaces(hidden.slice())) log.warn("hide native Spaces failed count={d}", .{hidden.count});
-        },
-        .native_workspace_move_failed => |failure| {
-            log.warn("native workspace move failed source={d} target={d}", .{
-                failure.source.workspace_id,
-                failure.target.workspace_id,
-            });
-            // Windows never left their Spaces; adopt wherever the Spaces are.
-            reconcileNativeSpaceTopologyIfNeeded();
-        },
-        .native_workspace_move_rejected => |request| log.debug("native workspace move rejected target={any} source_display={?d}", .{
-            request.target,
-            request.source_display_id,
-        }),
         .apply_pending_focus => |pending| applyPendingFocusEntry(pending),
         .window_focus_deferred => |deferred| executeWindowFocusDeferred(deferred),
         .window_focus_accepted => |accepted| executeWindowFocusAccepted(accepted),
-        .follow_focus_ignored_during_native_switch => |ignored| log.debug("follow focus ignored during native switch wid={d} pid={d} workspace={d} target_workspace={d}", .{
-            ignored.observation.window_id,
-            ignored.observation.process_id,
-            ignored.observation.target.workspace_id,
-            ignored.pending_target.workspace_id,
-        }),
         .follow_focus_ignored_inactive_app => |ignored| log.debug("follow focus ignored from inactive app wid={d} pid={d} workspace={d} active_pid={d}", .{
             ignored.window_id,
             ignored.process_id,
@@ -5014,11 +4288,11 @@ fn executeStateEffect(effect: state_mod.Effect) void {
         },
         .display_resettle_due => {
             log.debug("display resettle", .{});
-            reconcileDisplays(g_state.display_resettle_cause);
+            reconcileDisplays();
         },
         .reconcile_displays => {
             log.debug("display changed", .{});
-            reconcileDisplays(.display_change);
+            reconcileDisplays();
         },
         .focus_window => |focus| {
             cancelPendingMouseFocus(false, false);
@@ -5051,15 +4325,6 @@ fn executeStateEffect(effect: state_mod.Effect) void {
         .retile_requested => |request| executeRetileRequest(request),
         .cleanup_requested => |request| executeCleanupRequest(request),
         .clean_offscreen_windows => |cleanup| if (cleanupOffscreenWindows(&cleanup)) requestRetileAllDisplays(),
-        .spaces_settings_changed => |settings| {
-            if (settings.rearranges_automatically) {
-                log.warn("macOS rearranges Spaces by recent use; workspace numbers can change when BobrWM restarts", .{});
-            }
-            if (settings.displays_share_spaces) {
-                log.warn("\"Displays have separate Spaces\" is off; workspaces cannot be mapped per display", .{});
-            }
-            statusbar.setSpacesWarnings(settings.rearranges_automatically, settings.displays_share_spaces);
-        },
         .cleanup_request_overflow => |process_id| {
             log.warn("cleanup: pid queue saturated, scheduling broad reconciliation pid={d}", .{process_id});
             g_event_overflow_recovery_pending = true;
@@ -5120,6 +4385,8 @@ fn executeCenterWindow(center: state_mod.CenterWindowEffect) void {
 fn executeWindowMoved(move: state_mod.WindowMoveEffect) void {
     const current_space = managedWindowSpace(move.window_id) orelse return;
     if (!current_space.key.eql(move.target.key)) return;
+    reconcileParking();
+    if (!spaceVisible(move.target) and spaceVisible(move.source)) _ = focusWorkspaceWindow(move.source);
     if (move.should_follow_focus) {
         const window = managedWindow(move.window_id) orelse return;
         observeWindowFocus(window, .keyboard, null);
@@ -5157,12 +4424,13 @@ fn executeDeferredWindowReady(ready: state_mod.ReadyWindowCandidate) void {
 fn executeAppLaunchRetry(process_id: i32) void {
     log.debug("app-launch-retry: retrying discovery for pid={d}", .{process_id});
     ax_observer.observeApp(process_id);
-    discoverWindows(.runtime);
+    discoverWindows();
     retile();
     updateStatusBar();
 }
 
 fn executeRetileRequest(request: state_mod.RetileRequest) void {
+    reconcileParking();
     if (request.all_displays) {
         retileAllDisplays();
         return;
@@ -5225,7 +4493,7 @@ fn executeWindowGeometryObserved(
         return;
     }
 
-    const tab_dragged_out = checkTabDragOut(observation.process_id, observation.window_id);
+    const tab_dragged_out = checkTabDragOut(observation.window_id);
     const layout_wid = g_state.windowTabLeader(observation.window_id);
 
     if (updateDraggedWindowGeometry(observation.window_id, observation.frame)) {
@@ -5377,49 +4645,6 @@ fn executeWindowFocusAccepted(accepted: @FieldType(state_mod.Effect, "window_foc
     });
 }
 
-fn executeNativeWindowMove(pending: state_mod.PendingNativeWindowMove) void {
-    g_adoption_on_screen = null;
-    if (moveTabGroupToNativeSpace(pending.window_id, pending.target)) return;
-
-    log.warn("native window move: initial write failed wid={d} workspace={d}", .{
-        pending.window_id,
-        pending.target.workspace_id,
-    });
-    executeNativeWindowMoveRollback(pending);
-}
-
-fn retryNativeWindowMove(pending: state_mod.PendingNativeWindowMove) void {
-    if (!moveTabGroupToNativeSpace(pending.window_id, pending.target)) {
-        log.warn("native window move: retry failed wid={d} workspace={d}", .{
-            pending.window_id,
-            pending.target.workspace_id,
-        });
-        return;
-    }
-    log.debug("native window move: retry wid={d} workspace={d}", .{
-        pending.window_id,
-        pending.target.workspace_id,
-    });
-}
-
-fn executeNativeWindowMoveRollback(pending: state_mod.PendingNativeWindowMove) void {
-    const succeeded = rollbackNativeWindowMove(pending.window_id, pending);
-    dispatchStateEvent(.{ .native_window_move_rollback_result = .{
-        .window_id = pending.window_id,
-        .epoch = pending.epoch,
-        .succeeded = succeeded,
-    } });
-}
-
-fn completeNativeWindowMoveRollback(pending: state_mod.PendingNativeWindowMove) void {
-    log.warn("native window move: destination not confirmed; restored wid={d} workspace={d}", .{
-        pending.window_id,
-        pending.source.workspace_id,
-    });
-    retile();
-    updateStatusBar();
-}
-
 fn executeWorkspaceTransitionStarted(transition: state_mod.WorkspaceTransition) void {
     const current = g_state.workspace_transition orelse return;
     if (current.epoch != transition.epoch) return;
@@ -5445,6 +4670,14 @@ fn executeWorkspaceTransitionSettled(settlement: state_mod.WorkspaceTransitionSe
             transition.target.display_id,
             @tagName(reason),
         });
+        // A replacement tab can finish adoption after the initial focus pass.
+        // Retry only while we still hold focus on behalf of the empty target.
+        if (reason == .empty_workspace and spaceVisible(transition.target) and
+            focusedDisplayId() == transition.target.display_id and workspaceHasWindows(transition.target) and
+            frontmostApplicationPid() == std.c.getpid())
+        {
+            _ = focusWorkspaceWindow(transition.target);
+        }
     } else if (settlement.reason == .deadline_expired) {
         const front_pid = g_state.active_process_id orelse 0;
         const active_workspace_id = activeWorkspaceIdForDisplay(transition.target.display_id);
@@ -5470,233 +4703,24 @@ fn executeWorkspaceTransitionSettled(settlement: state_mod.WorkspaceTransitionSe
         });
     }
 
+    // A tab close can reveal its successor after the outgoing AX write
+    // has drained. Recheck both workspaces before accepting settled frames.
+    if (settlement.reason == .completed) reconcileParking();
     reconcileVisibleFramesFromWindowServer();
     applyDeferredFollowFocus(settlement.deferred_follow_focus);
 }
 
-fn executeNativeSwitch(effect: @FieldType(state_mod.Effect, "switch_native_space")) void {
-    const pending = g_state.pending_switch orelse return;
-    if (pending.epoch != effect.epoch or pending.phase != .preparing) return;
-    // Before WindowServer starts the slide; the effect drain's own hide runs
-    // after the gesture is already posted.
-    hideTransitioningDim();
-
-    const request = effect.request;
-    const native_space_id = request.target.key.id;
-    if (effect.direct_source_space_id) |source_space_id| {
-        if (g_sky.?.switchNativeSpaceDirect(request.target.display_id, source_space_id, native_space_id)) {
-            dispatchStateEvent(.{ .native_direct_switch_dispatched = .{
-                .epoch = effect.epoch,
-                .at_ms = nativeStateNowMs(),
-            } });
-            log.debug("native workspace direct switch requested epoch={d} display={d} workspace={d} source={d} target={d}", .{
-                effect.epoch,
-                request.target.display_id,
-                request.target.workspace_id,
-                source_space_id,
-                native_space_id,
-            });
-            updateStatusBar();
-            return;
-        }
-    }
-
-    const plan = g_sky.?.prepareNativeSpaceSwitch(request.target.display_id, native_space_id) orelse {
-        dispatchStateEvent(.{ .native_switch_effect_failed = .{
-            .epoch = effect.epoch,
-            .at_ms = nativeStateNowMs(),
-        } });
-        return;
-    };
-
-    dispatchStateEvent(.{ .native_gesture_prepared = .{
-        .epoch = effect.epoch,
-        .plan = plan,
-        .at_ms = nativeStateNowMs(),
-    } });
-
-    log.debug("native workspace switch requested epoch={d} display={d} workspace={d} space={d}", .{
-        effect.epoch,
-        request.target.display_id,
-        request.target.workspace_id,
-        native_space_id,
-    });
-    updateStatusBar();
-}
-
-fn executeNativeGesture(effect: @FieldType(state_mod.Effect, "post_native_gesture")) void {
-    const pending = g_state.pending_switch orelse return;
-    if (pending.epoch != effect.epoch or pending.phase != .delivering) return;
-    const gesture = pending.gesture orelse return;
-    if (gesture.phase != effect.phase or gesture.due_at_ms != null) return;
-
-    const succeeded = skylight.postDockSwipe(effect.phase, effect.direction, effect.velocity);
-    log.debug("native gesture delivery epoch={d} workspace={d} phase={s} direction={s} velocity={d} posted={}", .{
-        effect.epoch,               pending.request.target.workspace_id, @tagName(effect.phase),
-        @tagName(effect.direction), effect.velocity,                     succeeded,
-    });
-    dispatchStateEvent(.{ .native_gesture_posted = .{
-        .epoch = effect.epoch,
-        .phase = effect.phase,
-        .succeeded = succeeded,
-        .at_ms = nativeStateNowMs(),
-    } });
-}
-
-fn scheduleNativeGesture(epoch: state_mod.Epoch) void {
-    c.dispatch_after_f(
-        c.dispatch_time(c.DISPATCH_TIME_NOW, @import("native_gesture.zig").phase_delay_ms * std.time.ns_per_ms),
-        cg_extra.dispatch_get_main_queue(),
-        @ptrFromInt(epoch),
-        nativeGestureTimerFired,
-    );
-}
-
-fn nativeGestureTimerFired(context: ?*anyopaque) callconv(.c) void {
-    dispatchStateEvent(.{ .native_gesture_timer_fired = .{
-        .epoch = @intFromPtr(context),
-        .at_ms = nativeStateNowMs(),
-    } });
-}
-
 fn executeWorkspaceSwitch(workspace_switch: state_mod.WorkspaceSwitchEffect) void {
+    reconcileParking();
+    retile();
     updateStatusBar();
     const landed_wid = focusWorkspaceWindow(workspace_switch.target);
     if (workspace_switch.land_pointer) landPointer(workspace_switch.target.display_id, landed_wid);
 }
 
-fn observeNativeTopology(epoch: state_mod.Epoch) void {
-    const at_ms = nativeStateNowMs();
-    const topology = captureNativeTopology(.preserve_space_ids) orelse {
-        dispatchStateEvent(.{ .native_topology_unavailable = .{
-            .epoch = epoch,
-            .at_ms = at_ms,
-        } });
-        return;
-    };
-    var is_animating: ?bool = null;
-    if (g_state.pending_switch) |pending| {
-        is_animating = g_sky.?.nativeDisplayIsAnimating(pending.request.target.display_id);
-        const display = topology.findDisplay(pending.request.target.display_id);
-        log.debug("native switch observe epoch={d} phase={s} target_space={d} observed_space={?d} animating={?} queued={?d} remaining_ms={d}", .{
-            pending.epoch,
-            @tagName(pending.phase),
-            pending.request.target.key.id,
-            if (display) |value| value.observed_space_id else null,
-            is_animating,
-            if (g_state.queued_switch) |queued| queued.target.workspace_id else null,
-            pending.deadline_at_ms -| at_ms,
-        });
-    }
-    dispatchStateEvent(.{ .native_topology_observed = .{
-        .topology = &topology,
-        .epoch = epoch,
-        .at_ms = at_ms,
-        .is_animating = is_animating,
-    } });
-}
-
-fn completeNativeSwitch(space: state_mod.SpaceRef, epoch: state_mod.Epoch) void {
-    const started_ns = nanoTimestamp();
-    if (g_state.space(space.key) == null) return;
-
-    // Windows dragged between Spaces in Mission Control change no topology;
-    // a shown Space is the first chance to see where they went.
-    observeWindowPlacements(.settled);
-    discoverWindows(.native_switch);
-    clearDragPreview();
-    requestRetileDisplay(space.display_id);
-    if (!g_event_drain_active) flushRetileRequests();
-    updateStatusBar();
-
-    const elapsed_ms = @divTrunc(nanoTimestamp() - started_ns, std.time.ns_per_ms);
-    log.debug("[trace] native workspace switch completed state_epoch={d} workspace={d} display={d} elapsed_ms={}", .{
-        epoch,
-        space.workspace_id,
-        space.display_id,
-        elapsed_ms,
-    });
-}
-
-fn failNativeSwitch(failure: @FieldType(state_mod.Effect, "native_switch_failed")) void {
-    log.warn("native workspace switch failed state_epoch={d} display={d} workspace={d} target_space={d} reason={s} actual_space={d} actual_workspace={d}", .{
-        failure.epoch,
-        failure.request.target.display_id,
-        failure.request.target.workspace_id,
-        failure.request.target.key.id,
-        @tagName(failure.reason),
-        if (failure.actual) |actual| actual.key.id else 0,
-        if (failure.actual) |actual| actual.workspace_id else 0,
-    });
-    reconcileObservedNativeTopology();
-}
-
-fn reconcileObservedNativeTopology() void {
-    const started_ns = nanoTimestamp();
-    observeWindowPlacements(.settled);
-    discoverWindows(.runtime);
-    retile();
-    updateStatusBar();
-
-    const elapsed_ms = @divTrunc(nanoTimestamp() - started_ns, std.time.ns_per_ms);
-    log.debug("[trace] native topology reconcile elapsed_ms={}", .{elapsed_ms});
-}
-
-fn observeWindowPlacements(reason: state_mod.WindowPlacementReason) void {
-    var topology = g_sky.?.nativeSpaceTopology() orelse {
-        log.warn("window placement: WindowServer snapshot unavailable reason={s}", .{@tagName(reason)});
-        return;
-    };
-    defer topology.deinit();
-    const on_screen = OnScreenWindows.snapshot();
-
-    // Collected first: each observation can change the window catalog.
-    var observations: [state_mod.max_managed_windows]state_mod.WindowPlacementObservation = undefined;
-    var observation_count: usize = 0;
-    for (g_state.windows.items()) |managed_window| {
-        const wid = managed_window.window_id;
-        if (g_state.windowTabLeader(wid) != wid) continue;
-        const visible_wid = g_state.windowTabActive(wid);
-        // Settling adopts only visible windows; skip the Space query for the rest.
-        if (reason == .settled and (on_screen.truncated or !on_screen.contains(visible_wid))) continue;
-        observations[observation_count] = .{
-            .window_id = wid,
-            .space_id = nativeSpaceIdForWindowInTopology(&topology, visible_wid),
-            .is_on_screen = !on_screen.truncated and on_screen.contains(visible_wid),
-            .reason = reason,
-        };
-        observation_count += 1;
-    }
-
-    for (observations[0..observation_count]) |observation| {
-        dispatchStateEvent(.{ .window_placement_observed = observation });
-    }
-}
-
-fn nativeSpaceIdForWindowInTopology(topology: *const skylight.NativeSpaceTopology, wid: u32) ?u64 {
-    const sky = &g_sky.?;
-    for (g_displays[0..g_display_count]) |display| {
-        if (topology.spaceIdForWindow(sky, wid, display.id)) |space_id| return space_id;
-    }
-    return null;
-}
-
-fn processDueNativeStateObservation() bool {
-    const now_ms = nativeStateNowMs();
-    const timer = g_state.dueObservation(now_ms) orelse return false;
-    dispatchStateEvent(.{ .observation_timer_fired = .{
-        .epoch = timer.epoch,
-        .at_ms = now_ms,
-    } });
-    return true;
-}
-
-/// On a role-poll tick, run the trailing reconcile once the arrangement has
-/// been quiet for the settle delay. Returns true when it fired so the tick
-/// skips the rest of its work this round.
 fn processDueDisplayResettle() bool {
     const due_at_ms = g_state.display_resettle_due_at_ms orelse return false;
-    const at_ms = nativeStateNowMs();
+    const at_ms = nowMs();
     if (at_ms < due_at_ms) return false;
 
     dispatchStateEvent(.{ .display_resettle_timer_fired = at_ms });
@@ -5790,144 +4814,14 @@ fn processDeferredWindowCandidates() void {
     for (g_state.deferred_window_candidates.items()) |candidate| window_readiness.request(candidate.process_id, candidate.window_id, .deferred);
 }
 
-/// Report windows on hidden Spaces whose app rule names another workspace.
-/// AX cannot reach them until their Space is shown, so they are not adopted
-/// at startup; left alone, showing their Space reveals them where the rule
-/// says they do not belong, and adoption then moves them away.
-fn placeHiddenWindowsByRule() void {
-    if (!g_config.hasAppWorkspaceRules()) return;
-
-    var candidates: [256]shim.bw_window_info = undefined;
-    const discovery = enumerateWindows(&candidates, false);
-    if (discovery.truncated) log.debug("startup rule placement truncated limit={d}", .{candidates.len});
-
-    var topology = g_sky.?.nativeSpaceTopology() orelse return;
-    defer topology.deinit();
-
-    for (candidates[0..discovery.count]) |candidate| {
-        const rule_workspace_id = ruleWorkspaceId(candidate.pid) orelse continue;
-        dispatchStateEvent(.{ .window_placement_observed = .{
-            .window_id = candidate.wid,
-            .space_id = nativeSpaceIdForWindowInTopology(&topology, candidate.wid),
-            .rule_workspace_id = rule_workspace_id,
-            .reason = .startup,
-        } });
-    }
-}
-
-/// Capture one trustworthy app-to-workspace association per process before
-/// discovery. AX does not enumerate windows on inactive native Spaces, but it
-/// still exposes each app's focused window. Matching that ID to the all-Space
-/// CG snapshot avoids claiming unvalidated windows while letting Settings show
-/// applications on workspaces that have not yet been visited.
-fn captureWorkspaceApplicationInventory() void {
-    g_workspace_application_inventory_count = 0;
-
-    var candidates: [256]shim.bw_window_info = undefined;
-    const discovery = enumerateWindows(&candidates, false);
-    if (discovery.truncated) {
-        log.debug("startup application inventory truncated limit={d}", .{candidates.len});
-    }
-
-    const started_ns = nanoTimestamp();
-    const budget_ns = 500 * std.time.ns_per_ms;
-    var queried_pids: [max_workspace_application_inventory]i32 = undefined;
-    var queried_pid_count: usize = 0;
-
-    // Discovery only sees on-screen windows, so an app whose windows are all
-    // on hidden Spaces would go unobserved, and its new windows unnoticed.
-    var observed_pids: [max_workspace_application_inventory]i32 = undefined;
-    var observed_pid_count: usize = 0;
-    for (candidates[0..discovery.count]) |candidate| {
-        if (std.mem.findScalar(i32, observed_pids[0..observed_pid_count], candidate.pid) != null) continue;
-        if (observed_pid_count == observed_pids.len) break;
-        observed_pids[observed_pid_count] = candidate.pid;
-        observed_pid_count += 1;
-        observeProcess(candidate.pid);
-        ax_observer.observeApp(candidate.pid);
-    }
-
-    for (candidates[0..discovery.count]) |candidate| {
-        if (std.mem.findScalar(i32, queried_pids[0..queried_pid_count], candidate.pid) != null) continue;
-        if (queried_pid_count == queried_pids.len) break;
-        if (nanoTimestamp() - started_ns >= budget_ns) break;
-        queried_pids[queried_pid_count] = candidate.pid;
-        queried_pid_count += 1;
-
-        const focused_window_id = focusedWindowId(candidate.pid, 0.025) orelse continue;
-        const focused = findDiscoveredWindow(candidates[0..discovery.count], candidate.pid, focused_window_id) orelse continue;
-        const display_id = displayIdForFrame(.{
-            .x = focused.x,
-            .y = focused.y,
-            .width = focused.w,
-            .height = focused.h,
-        });
-        const space = windowCandidateSpace(focused_window_id, display_id) orelse continue;
-        if (g_workspace_application_inventory_count == g_workspace_application_inventory.len) break;
-        g_workspace_application_inventory[g_workspace_application_inventory_count] = .{
-            // Startup placement puts rule-pinned windows on their rule's Space.
-            .workspace_id = ruleWorkspaceId(candidate.pid) orelse space.workspace_id,
-            .process_id = candidate.pid,
-        };
-        g_workspace_application_inventory_count += 1;
-    }
-
-    log.debug("captured startup application inventory apps={d} queried={d}", .{
-        g_workspace_application_inventory_count,
-        queried_pid_count,
-    });
-}
-
-fn findDiscoveredWindow(
-    candidates: []const shim.bw_window_info,
-    process_id: i32,
-    window_id: u32,
-) ?shim.bw_window_info {
-    std.debug.assert(process_id > 0);
-    std.debug.assert(window_id > 0);
-    for (candidates) |candidate| {
-        if (candidate.pid == process_id and candidate.wid == window_id) return candidate;
-    }
-    return null;
-}
-
-fn processManaged(process_id: i32) bool {
-    std.debug.assert(process_id > 0);
-    for (g_state.windows.items()) |managed_window| {
-        if (managed_window.process_id == process_id) return true;
-    }
-    return false;
-}
-
-fn removeWorkspaceApplication(process_id: i32) void {
-    std.debug.assert(process_id > 0);
-    var write_index: usize = 0;
-    for (g_workspace_application_inventory[0..g_workspace_application_inventory_count]) |application| {
-        if (application.process_id == process_id) continue;
-        g_workspace_application_inventory[write_index] = application;
-        write_index += 1;
-    }
-    g_workspace_application_inventory_count = write_index;
-}
-
-const DiscoveryContext = enum {
-    runtime,
-    /// Landing on a native Space: refresh tab groups and defer observer setup.
-    native_switch,
-};
-
 /// Queue every unmanaged on-screen window for adoption once its app reports
 /// it ready.
-fn discoverWindows(context: DiscoveryContext) void {
-    // A multi-step native switch exposes intermediate Spaces long enough for
-    // CG and AX discovery. Adopt only after SkyLight confirms the destination.
-    if (nativeSwitchPending()) return;
+fn discoverWindows() void {
     const started_ns = nanoTimestamp();
 
-    const is_native_switch = context == .native_switch;
     const span = trace.begin("discover");
     var buf: [256]shim.bw_window_info = undefined;
-    const discovery = enumerateWindows(&buf, true);
+    const discovery = enumerateWindows(&buf);
     const enumerated_ns = nanoTimestamp();
     if (discovery.truncated) {
         log.warn("window discovery truncated limit={d}; excess windows remain unmanaged", .{buf.len});
@@ -5958,11 +4852,7 @@ fn discoverWindows(context: DiscoveryContext) void {
         // manageable (for example AX role/subrole is still pending).
         if (!already_observed) {
             observeProcess(info.pid);
-            if (is_native_switch) {
-                ax_observer.observeAppDeferred(info.pid);
-            } else {
-                ax_observer.observeApp(info.pid);
-            }
+            ax_observer.observeApp(info.pid);
             if (observed_pid_count < observed_pids.len) {
                 observed_pids[observed_pid_count] = info.pid;
                 observed_pid_count += 1;
@@ -5999,6 +4889,7 @@ fn discoverWindows(context: DiscoveryContext) void {
 /// costs a full list copy each time.
 const OnScreenWindows = struct {
     wids: [512]u32 = undefined,
+    pids: [512]i32 = undefined,
     count: usize = 0,
     truncated: bool = false,
 
@@ -6024,16 +4915,25 @@ const OnScreenWindows = struct {
             if (c.CFNumberGetValue(wid_ref, c.kCFNumberSInt32Type, &wid) == 0) continue;
             if (!cgWindowInfoVisible(info)) continue;
 
-            self.append(wid);
+            const owner = c.CFDictionaryGetValue(info, cg_extra.kCGWindowOwnerPID) orelse continue;
+            var pid: i32 = 0;
+            if (c.CFNumberGetValue(@ptrCast(owner), c.kCFNumberSInt32Type, &pid) == 0) continue;
+            self.append(wid, pid);
             if (self.truncated) break;
         }
 
         return self;
     }
 
-    fn append(self: *OnScreenWindows, wid: u32) void {
+    fn ownedBy(self: *const OnScreenWindows, wid: u32, pid: i32) bool {
+        const i = std.mem.findScalar(u32, self.wids[0..self.count], wid) orelse return false;
+        return self.pids[i] == pid;
+    }
+
+    fn append(self: *OnScreenWindows, wid: u32, pid: i32) void {
         if (self.truncated) return;
         if (self.count < self.wids.len) {
+            self.pids[self.count] = pid;
             self.wids[self.count] = wid;
             self.count += 1;
             return;
@@ -6068,9 +4968,9 @@ fn tabCandidates(
     for (g_state.windows.items()) |managed_window| {
         const win = managed_window.snapshot();
         if (win.pid != pid) continue;
-        const space = managedWindowSpace(win.wid) orelse continue;
-        const on_visible_workspace = spaceVisible(space);
-        const is_on_screen = on_visible_workspace and on_screen.contains(win.wid);
+        // A parked sibling is still on screen and must never be mistaken for
+        // the background tab of another parked window with identical bounds.
+        const is_on_screen = on_screen.contains(win.wid);
         // A visible window cannot be the slot replaced by a new tab.
         if (!include_on_screen and (is_on_screen or g_state.isWindowTabSuppressed(win.wid))) continue;
         if (count == out.len) {
@@ -6160,13 +5060,6 @@ fn adoptReadyWindow(
         log.debug("addNewWindow: already managed pid={d} wid={d}", .{ pid, wid });
         return false;
     }
-    if (nativeSwitchPending()) {
-        // A readiness answer left its queue before it got here, so a switch
-        // that began after the request would otherwise lose the window.
-        trackDeferredWindowCandidate(pid, wid, candidate_space);
-        log.debug("addNewWindow: deferred pid={d} wid={d} during native switch", .{ pid, wid });
-        return false;
-    }
 
     // New windows from Electron-family apps can be created before WindowServer
     // reports them as on-screen. Queue them for bounded re-evaluation rather
@@ -6205,7 +5098,7 @@ fn adoptReadyWindow(
     }
 
     const source_display_id = inferDisplayIdForWindow(wid) orelse display_id;
-    const source_ws = nativeWorkspaceForWindow(wid, source_display_id) orelse {
+    const source_ws = windowCandidateSpace(wid, source_display_id) orelse {
         trackDeferredWindowCandidate(pid, wid, candidate_space);
         log.debug("addNewWindow: deferred pid={d} wid={d} unsettled native Space", .{ pid, wid });
         return false;
@@ -6224,14 +5117,18 @@ fn adoptReadyWindow(
     defer untrackDeferredWindowCandidate(wid);
     if (joined) return false;
 
+    const suspended = takeSuspendedWindow(pid, wid) orelse inheritParkedSlot(pid, wid, window_frame, &on_screen);
+    if (g_visibility.journal.get(wid)) |entry| {
+        if (entry.pid == pid and entry.matchesProcess() and entry.matchesFootprint(window_frame)) window_frame = entry.original;
+    }
     dispatchStateEvent(.{ .adopt_new_window = .{
         .window_id = wid,
         .process_id = pid,
         .frame = window_frame,
-        .mode = if (shouldFloatWindow(pid, window_frame, is_resizable)) .floating else .tiled,
-        .native_space = source_ws,
-        .rule_workspace_id = ruleWorkspaceId(pid),
-        .at_ms = nativeStateNowMs(),
+        .mode = if (suspended) |saved| saved.mode else if (shouldFloatWindow(pid, window_frame, is_resizable)) .floating else .tiled,
+        .source = source_ws,
+        .rule_workspace_id = if (suspended) |saved| saved.workspace else ruleWorkspaceId(pid),
+        .at_ms = nowMs(),
     } });
     const adopted = g_state.window(wid) orelse {
         log.err("addNewWindow: failed to adopt pid={d} wid={d}", .{ pid, wid });
@@ -6270,15 +5167,77 @@ fn addNewWindow(pid: i32, wid: u32) void {
     // Use the window's own display, not the focused one.
     const display_id = inferDisplayIdForWindow(wid) orelse focusedDisplayId();
     const ws = windowCandidateSpace(wid, display_id) orelse {
-        log.debug("addNewWindow: ignored pid={d} wid={d} on unmanaged native Space", .{ pid, wid });
+        // A new native tab can become focused before it has Space membership.
+        // Promotion checks actual membership again before admitting the window.
+        if (ordinaryDesktop(display_id)) trackDeferredWindowCandidate(pid, wid, spaceForWorkspace(display_id, activeWorkspaceIdForDisplay(display_id)) orelse return);
         return;
     };
     trackPendingRoleWindow(pid, wid, ws);
 }
 
-fn hasWindowTabGroups() bool {
-    var leader_window_ids: [state_mod.max_managed_windows]u32 = undefined;
-    return g_state.windowTabGroupLeaderIds(&leader_window_ids).len != 0;
+const SuspendedWindow = struct {
+    pid: i32,
+    wid: u32,
+    workspace: u8,
+    mode: window_mod.WindowMode,
+    successor_until: u64,
+};
+var g_suspended: [state_mod.max_managed_windows]?SuspendedWindow = @splat(null);
+var g_next_suspended: usize = 0;
+
+fn rememberSuspendedWindow(wid: u32, successor_until: u64) void {
+    const win = managedWindow(wid) orelse return;
+    const space = managedWindowSpace(wid) orelse return;
+    _ = takeSuspendedWindow(win.pid, wid);
+    g_suspended[g_next_suspended] = .{ .wid = wid, .pid = win.pid, .workspace = space.workspace_id, .mode = win.mode, .successor_until = successor_until };
+    g_next_suspended = (g_next_suspended + 1) % g_suspended.len;
+}
+
+fn awaitingParkedTab(wid: u32) bool {
+    for (&g_suspended) |*slot| {
+        const saved = slot.* orelse continue;
+        if (saved.wid == wid) return saved.successor_until > nowMs();
+    }
+    return false;
+}
+
+// Before startup AX lists only the selected tab. Its destruction can precede
+// CG publishing the successor, so match at readiness, not at destruction.
+fn inheritParkedSlot(pid: i32, wid: u32, frame: window_mod.Window.Frame, on_screen: *const OnScreenWindows) ?SuspendedWindow {
+    if (g_visibility.journal.len == 0 or !on_screen.ownedBy(wid, pid) or g_visibility.journal.get(wid) != null) return null;
+    const now = nowMs();
+    var match: ?u32 = null;
+    for (&g_suspended) |*slot| {
+        const saved = slot.* orelse continue;
+        if (saved.pid != pid or saved.successor_until <= now or on_screen.contains(saved.wid)) continue;
+        const entry = g_visibility.journal.get(saved.wid) orelse continue;
+        if (entry.pid != pid or !entry.matchesFootprint(frame) or !entry.matchesProcess()) continue;
+        if (match != null) return null;
+        match = saved.wid;
+    }
+    const old = match orelse return null;
+    // An AX destroy alone doesn't prove the old CG identity is gone. Two
+    // replacements can also share a corner, so don't guess between them.
+    if (window_server.hasWindow(old)) return null;
+    const entry = g_visibility.journal.get(old).?;
+    for (on_screen.wids[0..on_screen.count], on_screen.pids[0..on_screen.count]) |other, owner| {
+        if (other == wid or owner != pid or managedWindow(other) != null) continue;
+        if (entry.matchesFootprint(liveWindowFrame(other) orelse continue)) return null;
+    }
+    g_visibility.replaceTab(old, wid);
+    log.debug("parked successor wid={d} → {d}", .{ old, wid });
+    return takeSuspendedWindow(pid, old);
+}
+
+fn takeSuspendedWindow(pid: i32, wid: u32) ?SuspendedWindow {
+    for (&g_suspended) |*slot| {
+        const saved = slot.* orelse continue;
+        if (saved.wid != wid or saved.pid != pid) continue;
+        slot.* = null;
+        if (saved.successor_until != 0 and saved.successor_until <= nowMs()) return null;
+        return saved;
+    }
+    return null;
 }
 
 /// Apps asked for their tab bar whose answer has not been applied. The drain
@@ -6287,18 +5246,24 @@ fn hasWindowTabGroups() bool {
 var g_tab_bar_pids: [app_queue.max_apps]i32 = undefined;
 var g_tab_bar_pid_count: usize = 0;
 
-/// Ask for the window list of each app whose tab group may have switched tabs;
-/// `applyTabBarObservation` corrects the active tab when it arrives.
-///
-/// macOS emits no notification of any kind when the user switches native tabs,
-/// so the recorded active tab is stale from that moment, and everything keyed
-/// off it — parking, restoring, retiling, focusing — would act on a window that
-/// is not on screen. The bar moves with the selection, so read it rather than
-/// track it.
-///
-/// The cheap gate is the point: a group whose recorded active tab is still on
-/// screen cannot have changed selection, so the app is only asked on an actual
-/// switch. Only the active tab moves here; membership is decided elsewhere.
+// After a close, AppKit can choose a different successor than catalog order.
+// A parked tab inherits the edge position, so matching the layout frame fails.
+// Only resolve selection within an established group, never infer membership.
+fn syncKnownTabs(on_screen: *const OnScreenWindows) void {
+    if (on_screen.truncated) return;
+    for (g_state.windows.items()) |member| {
+        if (!member.is_suppressed or !on_screen.ownedBy(member.window_id, member.process_id)) continue;
+        for (g_state.windows.items()) |other| {
+            if (other.tab_leader_window_id != member.tab_leader_window_id) continue;
+            if (other.window_id != member.window_id and on_screen.contains(other.window_id)) break;
+        } else {
+            log.debug("tab group leader={d} selected wid={d} (sole visible member)", .{ member.tab_leader_window_id, member.window_id });
+            setTabGroupActive(member.window_id);
+        }
+    }
+}
+
+/// Ask AX about unknown selections only after checking known members in CG.
 fn refreshTabGroupActiveTabs() void {
     var leader_window_ids: [state_mod.max_managed_windows]u32 = undefined;
     const group_leaders = g_state.windowTabGroupLeaderIds(&leader_window_ids);
@@ -6306,7 +5271,7 @@ fn refreshTabGroupActiveTabs() void {
 
     const on_screen = OnScreenWindows.snapshot();
     if (on_screen.truncated) return;
-
+    syncKnownTabs(&on_screen);
     for (group_leaders) |leader_window_id| {
         const group = g_state.windowTabGroup(leader_window_id) orelse continue;
         if (!tabBarMayHaveMoved(&group, &on_screen)) continue;
@@ -6339,7 +5304,6 @@ fn tabBarMayHaveMoved(group: *const state_mod.WindowTabGroupSnapshot, on_screen:
 fn applyTabBarObservation(pid: i32) void {
     forgetTabBarRequest(pid);
     // Intermediate Spaces show the wrong windows; the next drain asks again.
-    if (nativeSwitchPending()) return;
 
     var listed: app_windows.Snapshot = undefined;
     if (!app_windows.latest(pid, &listed)) return;
@@ -6545,7 +5509,6 @@ fn releaseProcess(pid: i32) void {
     if (g_focus_follows_mouse.intent) |intent| {
         if (intent.process_id == pid) cancelPendingMouseFocus(false, false);
     }
-    removeWorkspaceApplication(pid);
     ax_writer.forgetApp(pid);
     app_windows.forgetApp(pid);
     forgetTabBarRequest(pid);
@@ -6648,10 +5611,10 @@ fn cleanupWorkspaceWindowsForPid(pid: i32) bool {
         // visible Space so native visibility is not mistaken for destruction.
         if (!spaceVisible(ws)) continue;
 
-        const windows = workspaceWindows(ws);
-        for (windows.items()) |wid| {
-            const win = managedWindow(wid) orelse continue;
-            if (win.pid != pid) continue;
+        var leaders = g_state.windows.leaders(ws.key);
+        while (leaders.next()) |win| {
+            if (win.process_id != pid) continue;
+            const wid = win.window_id;
 
             var rect: skylight.CGRect = undefined;
             trace.countSkylight();
@@ -6711,10 +5674,22 @@ fn cleanupOffscreenWindows(cleanup: *const state_mod.OffscreenCleanup) bool {
         return false;
     }
 
+    // A replacement tab can still be waiting for membership or role readiness.
+    // Don't hold up unrelated apps' cleanup while its slot is reserved.
+    const awaiting_sibling = pendingWindowForPid(g_state.pending_role_windows.items(), pid) or
+        pendingWindowForPid(g_state.deferred_window_candidates.items(), pid);
+
     // Mutations are deferred so the snapshots above stay valid.
     var mutated = false;
     for (cleanup.windowIds()) |wid| {
         const win = managedWindow(wid) orelse continue;
+        const space = managedWindowSpace(wid) orelse continue;
+        if (!spaceVisible(space)) continue;
+        if (!on_screen.contains(wid) and window_server.hasWindow(wid)) {
+            const physical = g_sky.?.nativeSpaceIdForWindow(wid, space.display_id);
+            if (physical != null and physical != g_desktops[displayIndexById(space.display_id).?]) continue;
+            if (awaiting_sibling) continue;
+        }
         // A window whose native tab bar moved on can stay on screen under its
         // old ID while its app stops listing it: give its slot to its group.
         if (!listed.listsWindow(wid)) switch (adoptWindowAsBackgroundTab(win, &listed, &on_screen)) {
@@ -6728,6 +5703,7 @@ fn cleanupOffscreenWindows(cleanup: *const state_mod.OffscreenCleanup) bool {
         // On screen, it is not a ghost however little its app admits to it.
         if (on_screen.contains(wid)) continue;
 
+        rememberSuspendedWindow(wid, 0);
         dispatchStateEvent(.{ .window_offscreen_observed = wid });
         if (managedWindow(wid) != null) {
             log.debug("cleanup: keeping off-screen wid={d} pid={d}", .{ wid, pid });
@@ -6738,6 +5714,11 @@ fn cleanupOffscreenWindows(cleanup: *const state_mod.OffscreenCleanup) bool {
     }
 
     return mutated;
+}
+
+fn pendingWindowForPid(candidates: []const state_mod.WindowCandidate, pid: i32) bool {
+    for (candidates) |candidate| if (candidate.process_id == pid) return true;
+    return false;
 }
 
 /// Adopt a managed window as a member of an on-screen sibling's tab group.
@@ -6925,42 +5906,23 @@ fn fitLayoutToWindowFrame(wid: u32, frame: window_mod.Window.Frame) void {
     }
 }
 
-/// Reconciles workspace/display state after monitor topology changes.
-///
-/// Workspaces keep their Space IDs across display changes, even when macOS
-/// restores Spaces at different ordinals, so a workspace number always names
-/// the same windows.
-fn reconcileDisplayChange(cause: state_mod.DisplayReconcileCause) bool {
+fn reconcileDisplays() void {
     const focused_uuid: ?[16]u8 = blk: {
         const slot = displayIndexById(focusedDisplayId()) orelse break :blk null;
         break :blk g_displays[slot].uuid;
     };
 
-    const previous_displays = g_displays;
-    const previous_display_count = g_display_count;
     refreshDisplays();
 
     const restored_focused_display_id = displayIdForUuid(focused_uuid) orelse primaryDisplayId();
-    const native_topology = (if (stepNativeSpaceCapacity() == .ready) captureNativeTopology(.preserve_space_ids) else null) orelse {
-        g_displays = previous_displays;
-        g_display_count = previous_display_count;
-        publishDisplayLayouts();
-        dispatchStateEvent(.{ .display_reconcile_unavailable = .{
-            .at_ms = nativeStateNowMs(),
-            .cause = cause,
-        } });
-        log.debug("display reconcile deferred until native Space topology is available", .{});
-        return false;
-    };
-    dispatchStateEvent(.{ .initialize_native_topology = .{
-        .topology = &native_topology,
-        .focused_display_id = restored_focused_display_id,
-        .at_ms = nativeStateNowMs(),
-    } });
+    configureWorkspaces();
+    g_state.workspace_topology.focused_display_id = restored_focused_display_id;
     assertDisplayCoverage();
     refreshRolePolling();
     warmDisplayLinks();
-    return true;
+    discoverWindows();
+    retile();
+    updateStatusBar();
 }
 
 /// Apply a target frame to a window, moving without a resize whenever the
@@ -7082,26 +6044,29 @@ fn centeredFrame(width: f64, height: f64, display: shim.bw_frame) window_mod.Win
     };
 }
 
-/// Restore floating windows of a shown workspace to their remembered position.
-/// Only acts when live bounds are off-display, so it never fights a placement
-/// the user set while the workspace was visible.
-///
-/// Fullscreen floating windows are the exception: they own the whole content
-/// frame, so they are placed regardless of where they currently sit. `content`
-/// is the display frame inset by the outer gaps, matching what retileDisplay
-/// hands tiled fullscreen windows.
-fn restoreFloatingWindows(ws: state_mod.SpaceRef, display: shim.bw_frame, content: window_mod.Window.Frame) void {
+fn readyForLayout(wid: u32, on_screen: *?OnScreenWindows) bool {
+    // During a switch every incoming window may still belong to the
+    // placement queue. Only ask CG when layout can actually take over.
+    if (g_visibility.journal.get(wid) != null) return false;
+    if (on_screen.* == null) on_screen.* = OnScreenWindows.snapshot();
+    return on_screen.*.?.contains(wid);
+}
+
+/// Leave user placements alone unless off-display. Fullscreen floating
+/// windows always fill the same inset frame as tiled fullscreen windows.
+fn restoreFloatingWindows(ws: state_mod.SpaceRef, display: shim.bw_frame, content: window_mod.Window.Frame, on_screen: *?OnScreenWindows) void {
     const sky = g_sky orelse return;
     const conn = sky.mainConnectionID();
 
-    const snapshot = workspaceWindows(ws);
-    for (snapshot.items()) |leader_wid| {
-        const leader = managedWindow(leader_wid) orelse continue;
+    var leaders = g_state.windows.leaders(ws.key);
+    while (leaders.next()) |leader| {
         if (leader.mode != .floating) continue;
+        const leader_wid = leader.window_id;
 
         // The leader owns the workspace slot and mode/fullscreen intent, but
         // the active tab is the window contributing pixels.
         const wid = g_state.windowTabActive(leader_wid);
+        if (!readyForLayout(wid, on_screen)) continue;
         var win = managedWindow(wid) orelse continue;
 
         // Mirrors the tiled fullscreen path in retileDisplay: gate on the
@@ -7174,7 +6139,7 @@ fn applyFrameToTabGroup(leader_wid: u32, frame: window_mod.Window.Frame) void {
 
 fn retileDisplay(display_id: u32) void {
     // Fullscreen belongs to macOS; never resize the hidden desktop behind it.
-    if (g_state.native_topology.observedWorkspace(display_id) == null) return;
+    if (!ordinaryDesktop(display_id)) return;
     const ws_id = activeWorkspaceIdForDisplay(display_id);
     const ws = spaceForWorkspace(display_id, ws_id) orelse return;
     const display_slot = displayIndexById(display_id) orelse return;
@@ -7186,11 +6151,12 @@ fn retileDisplay(display_id: u32) void {
 
     const frame = contentFrame(display, gaps.outer);
 
-    restoreFloatingWindows(ws, display, frame);
-    const following_app_resize = followingAppResize(ws.key);
+    var on_screen: ?OnScreenWindows = null;
+    restoreFloatingWindows(ws, display, frame, &on_screen);
 
     const window_count = g_state.layout.windowCount(ws.key);
     if (window_count == 0) return;
+    const following_app_resize = followingAppResize(ws.key);
 
     g_layout_entries.clearRetainingCapacity();
     g_layout_entries.ensureTotalCapacity(g_allocator, window_count) catch {
@@ -7219,6 +6185,7 @@ fn retileDisplay(display_id: u32) void {
         // restoreFloatingWindows does; applyFrameToTabGroup carries the frame
         // to the rest of the group afterwards.
         const visible_wid = g_state.windowTabActive(entry.wid);
+        if (!readyForLayout(visible_wid, &on_screen)) continue;
         var visible = managedWindow(visible_wid) orelse continue;
 
         // While an app is still resizing its own window, only its neighbors
@@ -7296,11 +6263,6 @@ fn reconcileFocusedWindow(pid: i32, focused_wid: u32) void {
     const span = trace.beginWindow("reconcile", pid, focused_wid);
     defer _ = span.endIfSlow();
 
-    if (nativeSwitchPending() and managedWindow(focused_wid) == null) {
-        log.debug("reconcile: deferred unknown wid={d} during native switch", .{focused_wid});
-        return;
-    }
-
     const is_managed = managedWindow(focused_wid) != null;
     const suppressed = g_state.isWindowTabSuppressed(focused_wid);
     const in_group = g_state.windowTabGroup(focused_wid) != null;
@@ -7328,7 +6290,7 @@ fn reconcileFocusedWindow(pid: i32, focused_wid: u32) void {
 /// Called on window_moved / window_resized — detects tab drag-out.
 /// When a suppressed tab's bounds diverge from its group's canonical frame,
 /// promote it to a standalone tiled window.
-fn checkTabDragOut(_: i32, wid: u32) bool {
+fn checkTabDragOut(wid: u32) bool {
     const group = g_state.windowTabGroup(wid) orelse return false;
     if (group.active_window_id == wid) return false;
     const leader = managedWindow(group.leader_window_id) orelse return false;
@@ -7364,42 +6326,54 @@ fn ruleWorkspaceId(pid: i32) ?u8 {
     return g_config.workspaceForApp(bundle_id);
 }
 
-// Bookkeeping for a window awaiting adoption; the reducer decides where it is
-// adopted.
-fn windowCandidateSpace(wid: u32, display_id: u32) ?state_mod.SpaceRef {
-    const native_space_id = g_sky.?.nativeSpaceIdForWindow(wid, display_id);
-    if (native_space_id) |space_id| {
-        if (g_state.space(.{ .id = space_id }) == null) return null;
+// A workspace can change displays while its windows are still parked on the
+// previous one. Check physical membership independently of the destination.
+fn onActiveDesktop(wid: u32, snapshot: *?skylight.NativeSpaceTopology) bool {
+    if (snapshot.* == null) snapshot.* = g_sky.?.nativeSpaceTopology() orelse return false;
+    const topology = &snapshot.*.?;
+    for (g_displays[0..g_display_count], 0..) |display, i| {
+        const desktop = g_desktops[i] orelse continue;
+        if (topology.currentSpaceId(display.id) == desktop and topology.spaceIdForWindow(&g_sky.?, wid, display.id) == desktop) return true;
     }
+    return false;
+}
 
-    // A fullscreen window has no ordinary membership. Do not let the
-    // active-workspace fallback adopt it into the hidden desktop.
-    if (native_space_id == null and g_state.native_topology.observedWorkspace(display_id) == null) return null;
-    if (native_space_id) |space_id| {
-        if (g_state.space(.{ .id = space_id })) |ws| return ws;
-    }
+fn onCurrentDesktop(wid: u32, display_id: u32) bool {
+    const slot = displayIndexById(display_id) orelse return false;
+    const desktop = g_desktops[slot] orelse return false;
+    var topology = g_sky.?.nativeSpaceTopology() orelse return false;
+    defer topology.deinit();
+    return topology.currentSpaceId(display_id) == desktop and topology.spaceIdForWindow(&g_sky.?, wid, display_id) == desktop;
+}
+
+fn windowCandidateSpace(wid: u32, display_id: u32) ?state_mod.SpaceRef {
+    if (!onCurrentDesktop(wid, display_id)) return null;
     const ws_id = activeWorkspaceIdForDisplay(display_id);
     return spaceForWorkspace(display_id, ws_id) orelse unreachable;
 }
 
-fn nativeWorkspaceForWindow(wid: u32, display_id: u32) ?state_mod.SpaceRef {
-    const space_id = g_sky.?.nativeSpaceIdForWindow(wid, display_id) orelse return null;
-    return g_state.space(.{ .id = space_id });
-}
-
 // Workspace switching
 
-fn switchWorkspace(target_id: u8) void {
-    const target_ws = spaceForCommand(focusedDisplayId(), target_id) orelse return;
+fn switchWorkspace(target_id: u8) bool {
+    const target_ws = g_state.logicalWorkspace(target_id) orelse return false;
+    if (!ordinaryDesktop(target_ws.display_id)) return false;
+    const source = spaceForWorkspace(target_ws.display_id, activeWorkspaceIdForDisplay(target_ws.display_id));
+    if (!spaceVisible(target_ws) and (source == null or workspaceHasWindows(source.?))) {
+        prepareParking(&OnScreenWindows.snapshot(), .{ .switching = target_ws }) catch |err| {
+            log.warn("workspace switch cancelled: {s}", .{@errorName(err)});
+            return false;
+        };
+    }
     // Leaving the pointer on the old display lets hover focus pull focus
     // straight back there.
     const cursor = if (g_config.mouse_follows_display) skylight.cursorLocation() else null;
     const land_pointer = if (cursor) |point| !rectContains(cg_extra.CGDisplayBounds(target_ws.display_id), point) else false;
     dispatchStateEvent(.{ .request_workspace_switch = .{
         .target = target_ws,
-        .at_ms = nativeStateNowMs(),
+        .at_ms = nowMs(),
         .land_pointer = land_pointer,
     } });
+    return spaceVisible(target_ws);
 }
 
 /// Move the pointer into the window a switch focused, or to the display center
@@ -7432,23 +6406,26 @@ fn rectContains(rect: c.CGRect, point: c.CGPoint) bool {
         point.y >= rect.origin.y and point.y < rect.origin.y + rect.size.height;
 }
 
+fn workspaceFocusCandidate(ws: state_mod.SpaceRef) ?u32 {
+    if (!workspaceHasWindows(ws)) return null;
+    const on_screen = OnScreenWindows.snapshot();
+    syncKnownTabs(&on_screen);
+    if (focusedWorkspaceWindow(ws)) |wid| {
+        if (on_screen.contains(g_state.windowTabActive(wid))) return wid;
+    }
+    var leaders = g_state.windows.leaders(ws.key);
+    while (leaders.next()) |win| {
+        if (on_screen.contains(g_state.windowTabActive(win.window_id))) return win.window_id;
+    }
+    return null;
+}
+
 /// Focus the remembered (or first available) window on a workspace and return
 /// the window that received focus.
 fn focusWorkspaceWindow(ws: state_mod.SpaceRef) ?u32 {
-    if (g_state.native_topology.observedWorkspace(ws.display_id) == null) return null;
+    if (!ordinaryDesktop(ws.display_id)) return null;
     var landed_wid: ?u32 = null;
-    var focus_wid = focusedWorkspaceWindow(ws);
-    if (focus_wid) |fwid| {
-        if (managedWindow(fwid) == null) focus_wid = null;
-    }
-    if (focus_wid == null) {
-        const snapshot = workspaceWindows(ws);
-        for (snapshot.items()) |wid| {
-            if (managedWindow(wid) == null) continue;
-            focus_wid = wid;
-            break;
-        }
-    }
+    const focus_wid = workspaceFocusCandidate(ws);
     if (focus_wid) |fwid| {
         const actual_wid = g_state.windowTabActive(fwid);
         if (managedWindow(actual_wid)) |win| {
@@ -7476,6 +6453,17 @@ fn focusWorkspaceWindow(ws: state_mod.SpaceRef) ?u32 {
     }
 
     if (focus_wid == null) {
+        // Don't send keystrokes to the parked app on an empty workspace.
+        ax_writer.cancelFocus();
+        const front_pid = frontmostApplicationPid();
+        for (g_visibility.journal.slice()) |entry| {
+            if (entry.pid != front_pid) continue;
+            if (objc.getClass("NSApplication")) |cls| {
+                const app = cls.msgSend(objc.Object, "sharedApplication", .{});
+                app.msgSend(void, "activateIgnoringOtherApps:", .{true});
+            }
+            break;
+        }
         log.debug("workspace focus target workspace={d} focused_wid=0 actual_wid=0 reason=empty", .{ws.workspace_id});
         if (g_state.workspace_transition) |transition| {
             if (transition.target.key.eql(ws.key)) {
@@ -7486,24 +6474,29 @@ fn focusWorkspaceWindow(ws: state_mod.SpaceRef) ?u32 {
     return landed_wid;
 }
 
-fn moveWindowToWorkspace(target_id: u8) void {
+fn moveWindowToWorkspace(target_id: u8) bool {
     const ctx = actionContext() orelse {
         log.debug("move workspace skipped: no visible AX-focused managed window", .{});
-        return;
+        return false;
     };
     const wid = ctx.focused_wid;
     const win = ctx.focused_win;
     const ws = ctx.workspace;
-    if (target_id == ws.workspace_id and ws.display_id == focusedDisplayId()) return;
+    if (target_id == ws.workspace_id and ws.display_id == focusedDisplayId()) return true;
 
     log.debug("move workspace target wid={d} pid={d} source={d} target={d}", .{ wid, win.pid, ws.workspace_id, target_id });
 
-    const target_ws = spaceForCommand(ws.display_id, target_id) orelse return;
+    const target_ws = g_state.logicalWorkspace(target_id) orelse return false;
+    if (!ordinaryDesktop(target_ws.display_id)) return false;
+    if (!spaceVisible(target_ws)) prepareParking(&OnScreenWindows.snapshot(), .{ .moving = g_state.windowTabLeader(wid) }) catch |err| {
+        log.warn("window move cancelled: {s}", .{@errorName(err)});
+        return false;
+    };
     dispatchStateEvent(.{ .request_window_move = .{
         .window_id = wid,
         .target = target_ws,
-        .should_move_native = true,
     } });
+    return (managedWindowSpace(wid) orelse return false).key.eql(target_ws.key);
 }
 
 /// Update every ownership structure for a cross-display move. The caller owns
@@ -7524,7 +6517,6 @@ fn reassignManagedWindowToDisplay(wid: u32, target_display_id: u32, should_follo
     dispatchStateEvent(.{ .request_window_move = .{
         .window_id = wid,
         .target = target_ws,
-        .should_move_native = false,
         .should_follow_focus = should_follow_focus,
     } });
     return managedWindowSpace(wid).?.key.eql(target_ws.key);
@@ -7547,21 +6539,15 @@ fn moveWindowToDisplay(target_display_slot: u8) void {
     _ = moveManagedWindowToDisplay(ctx.focused_wid, target_display_id);
 }
 
-/// The reducer resolves the source and target when the move starts, which
-/// can be after earlier queued moves have shifted focus.
 fn requestWorkspaceMove(target: state_mod.DisplayChoice) void {
-    if (!g_sky.?.supportsNativeSpaceMoves()) {
-        log.warn("move workspace to display needs native Space moves, unavailable on this macOS", .{});
-        return;
-    }
     var order: state_mod.DisplayOrder = .{};
     for (g_displays[0..g_display_count]) |display| {
         order.display_ids[order.display_count] = display.id;
         order.display_count += 1;
     }
-    dispatchStateEvent(.{ .request_native_workspace_move = .{
+    dispatchStateEvent(.{ .request_workspace_move = .{
         .command = .{ .target = target, .display_order = order },
-        .at_ms = nativeStateNowMs(),
+        .at_ms = nowMs(),
     } });
 }
 
@@ -7649,13 +6635,15 @@ fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
                         return;
                     }
                 },
-                .index => |n| switchWorkspace(n),
+                .index => |n| if (!switchWorkspace(n)) {
+                    ipc.writeResponse(client_fd, "err: cannot switch workspace\n");
+                    return;
+                },
             }
             ipc.writeResponse(client_fd, "ok\n");
         },
         .move_to_workspace => |n| {
-            moveWindowToWorkspace(n);
-            ipc.writeResponse(client_fd, "ok\n");
+            ipc.writeResponse(client_fd, if (moveWindowToWorkspace(n)) "ok\n" else "err: cannot move window to workspace\n");
         },
         .move_to_display => |n| {
             moveWindowToDisplay(n);
@@ -7684,10 +6672,6 @@ fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
                 ipc.writeResponse(client_fd, "err: no focused managed window\n");
                 return;
             };
-            if (ctx.layout_kind != .bsp) {
-                ipc.writeResponse(client_fd, "err: not in bsp mode\n");
-                return;
-            }
             if (!g_state.layout.hasParentSplit(ctx.workspace.key, ctx.focused_wid)) {
                 ipc.writeResponse(client_fd, "err: no parent split\n");
                 return;
@@ -7704,10 +6688,6 @@ fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
                 ipc.writeResponse(client_fd, "err: no focused managed window\n");
                 return;
             };
-            if (ctx.layout_kind != .bsp) {
-                ipc.writeResponse(client_fd, "err: not in bsp mode\n");
-                return;
-            }
             if (!g_state.layout.hasParentSplit(ctx.workspace.key, ctx.focused_wid)) {
                 ipc.writeResponse(client_fd, "err: no parent split\n");
                 return;
@@ -7728,10 +6708,6 @@ fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
                 ipc.writeResponse(client_fd, "err: no focused managed window\n");
                 return;
             };
-            if (ctx.layout_kind != .bsp) {
-                ipc.writeResponse(client_fd, "err: not in bsp mode\n");
-                return;
-            }
             dispatchLayoutCommand(.{ .mirror = .{
                 .space_key = ctx.workspace.key,
                 .axis = axis,
@@ -7743,10 +6719,6 @@ fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
                 ipc.writeResponse(client_fd, "err: no focused managed window\n");
                 return;
             };
-            if (ctx.layout_kind != .bsp) {
-                ipc.writeResponse(client_fd, "err: not in bsp mode\n");
-                return;
-            }
             dispatchLayoutCommand(.{ .equalize = .{
                 .space_key = ctx.workspace.key,
                 .ratio = g_config.bsp_split_ratio,
@@ -7758,10 +6730,6 @@ fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
                 ipc.writeResponse(client_fd, "err: no focused managed window\n");
                 return;
             };
-            if (ctx.layout_kind != .bsp) {
-                ipc.writeResponse(client_fd, "err: not in bsp mode\n");
-                return;
-            }
             dispatchLayoutCommand(.{ .balance = ctx.workspace.key }, ctx.workspace.display_id);
             ipc.writeResponse(client_fd, "ok\n");
         },
@@ -7774,10 +6742,6 @@ fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
                 ipc.writeResponse(client_fd, "err: no focused managed window\n");
                 return;
             };
-            if (ctx.layout_kind != .bsp) {
-                ipc.writeResponse(client_fd, "err: not in bsp mode\n");
-                return;
-            }
             dispatchLayoutCommand(.{ .rotate = .{
                 .space_key = ctx.workspace.key,
                 .degrees = degrees,
@@ -7791,6 +6755,11 @@ fn ipcDispatch(cmd: []const u8, client_fd: posix.socket_t) void {
     }
 }
 
+fn queryBundleId(pid: i32, buf: *[osutil.BundleIdCache.max_len]u8) []const u8 {
+    const id = appBundleId(pid, buf) orelse return "(unknown)";
+    return if (id.len == 0) "(unknown)" else id;
+}
+
 fn ipcQueryWindows(fd: posix.socket_t, format: ipc.IpcCommand.QueryFormat) void {
     const started_ns = nanoTimestamp();
     const ws = activeWorkspace();
@@ -7798,38 +6767,25 @@ fn ipcQueryWindows(fd: posix.socket_t, format: ipc.IpcCommand.QueryFormat) void 
     defer out.deinit();
     const w = &out.writer;
     var written: usize = 0;
-    const snapshot = workspaceWindows(ws);
-
-    switch (format) {
-        .text => for (snapshot.items()) |wid| {
-            if (managedWindow(wid)) |win| {
-                var id_buf: [256]u8 = undefined;
-                const id_len = if (appBundleId(win.pid, &id_buf)) |id| id.len else 0;
-                const bundle_id: []const u8 = if (id_len > 0) id_buf[0..id_len] else "(unknown)";
-
-                w.print("{d} {d} {s} {d} {d} {d:.0} {d:.0} {d:.0} {d:.0}\n", .{
-                    win.wid,     win.pid,     bundle_id,       ws.workspace_id,  ws.display_id,
-                    win.frame.x, win.frame.y, win.frame.width, win.frame.height,
-                }) catch break;
-                written += 1;
-            }
-        },
-        .json => {
-            var json: std.json.Stringify = .{ .writer = w };
-            json.beginArray() catch {};
-            for (snapshot.items()) |wid| {
-                if (managedWindow(wid)) |win| {
-                    var id_buf: [256]u8 = undefined;
-                    const id_len = if (appBundleId(win.pid, &id_buf)) |id| id.len else 0;
-                    const bundle_id: []const u8 = if (id_len > 0) id_buf[0..id_len] else "(unknown)";
-
-                    writeWindowJson(&json, win, ws, bundle_id) catch break;
-                    written += 1;
-                }
-            }
-            json.endArray() catch {};
-            w.writeByte('\n') catch {};
-        },
+    var json: std.json.Stringify = .{ .writer = w };
+    if (format == .json) json.beginArray() catch {};
+    var leaders = g_state.windows.leaders(ws.key);
+    while (leaders.next()) |leader| {
+        const win = leader.snapshot();
+        var buf: [osutil.BundleIdCache.max_len]u8 = undefined;
+        const bundle_id = queryBundleId(win.pid, &buf);
+        switch (format) {
+            .text => w.print("{d} {d} {s} {d} {d} {d:.0} {d:.0} {d:.0} {d:.0}\n", .{
+                win.wid,     win.pid,     bundle_id,       ws.workspace_id,  ws.display_id,
+                win.frame.x, win.frame.y, win.frame.width, win.frame.height,
+            }) catch break,
+            .json => writeWindowJson(&json, win, ws, bundle_id) catch break,
+        }
+        written += 1;
+    }
+    if (format == .json) {
+        json.endArray() catch {};
+        w.writeByte('\n') catch {};
     }
 
     const payload = out.written();
@@ -7852,32 +6808,28 @@ fn ipcQueryApps(fd: posix.socket_t, format: ipc.IpcCommand.QueryFormat) void {
     if (format == .json) json.beginArray() catch {};
 
     for (g_state.spaces.spaces[0..g_state.spaces.space_count]) |ws| {
-        const snapshot = workspaceWindows(ws);
-        for (snapshot.items()) |wid| {
-            if (managedWindow(wid)) |win| {
-                // Deduplicate by PID
-                if (std.mem.findScalar(i32, seen_pids[0..seen_count], win.pid) != null) continue;
-                if (seen_count >= seen_pids.len) break;
-                seen_pids[seen_count] = win.pid;
-                seen_count += 1;
+        var leaders = g_state.windows.leaders(ws.key);
+        while (leaders.next()) |leader| {
+            const pid = leader.process_id;
+            if (std.mem.findScalar(i32, seen_pids[0..seen_count], pid) != null) continue;
+            if (seen_count >= seen_pids.len) break;
+            seen_pids[seen_count] = pid;
+            seen_count += 1;
 
-                var id_buf: [256]u8 = undefined;
-                const id_len = if (appBundleId(win.pid, &id_buf)) |id| id.len else 0;
-                const bundle_id: []const u8 = if (id_len > 0) id_buf[0..id_len] else "(unknown)";
-
-                switch (format) {
-                    .text => w.print("{s}\t{d}\n", .{ bundle_id, win.pid }) catch break,
-                    .json => {
-                        json.beginObject() catch break;
-                        json.objectField("bundle_id") catch break;
-                        json.write(bundle_id) catch break;
-                        json.objectField("process_id") catch break;
-                        json.write(win.pid) catch break;
-                        json.endObject() catch break;
-                    },
-                }
-                written += 1;
+            var buf: [osutil.BundleIdCache.max_len]u8 = undefined;
+            const bundle_id = queryBundleId(pid, &buf);
+            switch (format) {
+                .text => w.print("{s}\t{d}\n", .{ bundle_id, pid }) catch break,
+                .json => {
+                    json.beginObject() catch break;
+                    json.objectField("bundle_id") catch break;
+                    json.write(bundle_id) catch break;
+                    json.objectField("process_id") catch break;
+                    json.write(pid) catch break;
+                    json.endObject() catch break;
+                },
             }
+            written += 1;
         }
     }
 
@@ -7913,13 +6865,14 @@ fn writeWorkspaceText(writer: *std.Io.Writer) void {
     var workspace_id: u8 = 1;
     while (workspace_id <= workspaceCount()) : (workspace_id += 1) {
         const space = g_state.logicalWorkspace(workspace_id) orelse unreachable;
-        var window_ids: [state_mod.max_managed_windows]u32 = undefined;
-        const windows = g_state.workspaceWindowIds(space.key, &window_ids);
+        var leaders = g_state.windows.leaders(space.key);
+        var count: usize = 0;
+        while (leaders.next() != null) count += 1;
         writer.print("{d} {s} {d} {d}\n", .{
             workspace_id,
             if (spaceVisible(space)) "visible" else "hidden",
             g_state.focusedWorkspaceWindow(workspace_id) orelse 0,
-            windows.len,
+            count,
         }) catch return;
     }
 }
@@ -7948,13 +6901,10 @@ fn writeWorkspaceJsonEntry(json: *std.json.Stringify, space: state_mod.SpaceRef)
     try json.objectField("windows");
     try json.beginArray();
 
-    var window_ids: [state_mod.max_managed_windows]u32 = undefined;
-    for (g_state.workspaceWindowIds(space.key, &window_ids)) |wid| {
-        const win = managedWindow(wid) orelse continue;
-        var id_buf: [256]u8 = undefined;
-        const id_len = if (appBundleId(win.pid, &id_buf)) |id| id.len else 0;
-        const bundle_id: []const u8 = if (id_len > 0) id_buf[0..id_len] else "(unknown)";
-        try writeWindowJson(json, win, space, bundle_id);
+    var leaders = g_state.windows.leaders(space.key);
+    while (leaders.next()) |leader| {
+        var buf: [osutil.BundleIdCache.max_len]u8 = undefined;
+        try writeWindowJson(json, leader.snapshot(), space, queryBundleId(leader.process_id, &buf));
     }
     try json.endArray();
     try json.endObject();
@@ -8043,6 +6993,8 @@ fn writeWindowJson(
 }
 
 test {
+    _ = Visibility;
+    _ = parking;
     _ = ax_mod;
     _ = app_windows;
 }

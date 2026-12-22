@@ -309,7 +309,7 @@ test "settings by path and by table" {
     var a = t.applier();
     const at: Location = .{ .file = "init.lua", .line = 2 };
     try a.set("gaps.inner", .{ .integer = 8 }, at);
-    try a.set("layout", .{ .string = "monocle" }, at);
+    try a.set("layout", .{ .string = "dwindle" }, at);
     try a.setAll((try t.parse(
         \\{ "dimmed_inactive": { "enabled": true, "level": 0.3 }, "workspace_names": ["a", "b"], "bsp_split_ratio": 1 }
     )).object, at);
@@ -317,7 +317,7 @@ test "settings by path and by table" {
     const s = t.layer.settings;
     try std.testing.expectEqual(8, s.gaps.inner.?.value);
     try std.testing.expectEqual(2, s.gaps.inner.?.location.line);
-    try std.testing.expectEqual(.monocle, s.layout.?.value);
+    try std.testing.expectEqual(.dwindle, s.layout.?.value);
     try std.testing.expect(s.dimmed_inactive.enabled.?.value);
     try std.testing.expectApproxEqAbs(0.3, s.dimmed_inactive.level.?.value, 1e-6);
     try std.testing.expectEqualStrings("b", s.workspace_names.?.value[1]);
@@ -339,7 +339,7 @@ test "bad settings are skipped with a diagnostic" {
     try t.expectMessage("unknown setting \"gaps.innr\"");
     try t.expectMessage("unknown setting \"gaps.inner.x\"");
     try t.expectMessage("gaps.inner: 70000 is out of range");
-    try t.expectMessage("layout: \"grid\" is not one of \"bsp\", \"monocle\"");
+    try t.expectMessage("layout: \"grid\" is not one of \"bsp\", \"dwindle\"");
     try t.expectMessage("focus_follows_mouse: expected a boolean, got string");
     // List-valued fields are bobrwm.keymap.set/rule territory, not settings.
     try t.expectMessage("unknown setting \"keybinds\"");

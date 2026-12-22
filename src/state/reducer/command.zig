@@ -27,12 +27,7 @@ pub fn reduceFocusDirection(
     command: @FieldType(Event, "focus_direction"),
 ) void {
     const action = resolveActionWindow(transition.model, command.window_id) orelse return;
-    const target_window_id = windowInDirection(transition.model, action, command.direction) orelse
-        transition.model.layout.cycleFocus(
-            action.space.key,
-            action.leader.window_id,
-            command.direction == .right or command.direction == .down,
-        ) orelse return;
+    const target_window_id = windowInDirection(transition.model, action, command.direction) orelse return;
     const target = transition.model.window(target_window_id) orelse return;
     const leader = transition.model.window(target.tab_leader_window_id) orelse return;
     if (!leader.space_key.eql(action.space.key)) return;
@@ -43,10 +38,6 @@ pub fn reduceFocusDirection(
         .workspace_id = action.space.workspace_id,
         .window_id = leader.window_id,
     });
-    _ = layout_reducer.applyEvent(transition, .{ .set_active = .{
-        .space_key = action.space.key,
-        .window_id = leader.window_id,
-    } });
     transition.addEffect(.{ .focus_window = .{
         .window_id = active.window_id,
         .process_id = active.process_id,
@@ -209,18 +200,6 @@ pub fn reduceWindowMoveRequest(transition: *Transition, request: WindowMoveReque
         if (active_window_id != moved.window_id) {
             transition.model.geometry.markSizeUnknown(active_window_id);
         }
-    }
-    // Moving across displays onto a Space that is already visible on the
-    // target display only needs the retile frame write; forcing a SkyLight
-    // Space move on top fights the frame placement and triggers retries.
-    const needs_native_space_move = request.should_move_native and
-        !(is_cross_display and transition.model.native_topology.isSpaceShown(target.key.id));
-    if (needs_native_space_move) {
-        workspace_reducer.reduceNativeWindowMoveTracked(transition, .{
-            .window_id = moved.window_id,
-            .source = action.space,
-            .target = target,
-        });
     }
 
     const active = transition.model.window(active_window_id) orelse return;

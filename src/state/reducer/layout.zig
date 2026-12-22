@@ -76,11 +76,5 @@ pub fn rebuild(transition: *Transition, request: *const LayoutRebuild) void {
                 return;
             }
         }
-        const focused_window_id = transition.model.focusedWorkspaceWindow(space.workspace_id) orelse continue;
-        if (!transition.model.layout.contains(space.key, focused_window_id)) continue;
-        _ = applyEvent(transition, .{ .set_active = .{
-            .space_key = space.key,
-            .window_id = focused_window_id,
-        } });
     }
 }

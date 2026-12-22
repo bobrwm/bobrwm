@@ -527,6 +527,13 @@ pub fn clearIntents(self: *Self) void {
     for (self.itemsMut()) |*stored| stored.value.intent = null;
 }
 
+/// Parking supersedes layout writes but preserves the window's identity.
+pub fn suspendLayout(self: *Self, wid: WindowId) void {
+    const entry = self.getPtr(wid) orelse return;
+    entry.intent = null;
+    entry.resample_at_ns = null;
+}
+
 fn items(self: *const Self) []const StoredEntry {
     return self.entries[0..self.entry_count];
 }

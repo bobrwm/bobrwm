@@ -200,11 +200,21 @@ pub fn forget(pid: i32) void {
 /// when the last callback is done using it. Until then, no other process can
 /// take its slot.
 pub fn retainQueue(pid: i32) ?c.dispatch_queue_t {
+    return retainBackgroundQueue(pid, false);
+}
+
+/// Lifecycle recovery runs before producers start or after stop drained them.
+/// The caller joins its own group without reopening normal job submission.
+pub fn retainRecoveryQueue(pid: i32) ?c.dispatch_queue_t {
+    return retainBackgroundQueue(pid, true);
+}
+
+fn retainBackgroundQueue(pid: i32, recovery: bool) ?c.dispatch_queue_t {
     std.debug.assert(pid > 0);
     c.os_unfair_lock_lock(&g_lock);
     defer c.os_unfair_lock_unlock(&g_lock);
 
-    if (!g_accepting) return null;
+    if (!g_accepting and !recovery) return null;
 
     const index = slotForPid(pid) orelse return null;
     const slot = &g_slots[index];
@@ -487,7 +497,6 @@ test "a blocked background job does not block interactive jobs for the same app"
 test "stop drains in-flight jobs and rejects submits until start" {
     const Probe = struct {
         var started: c.dispatch_semaphore_t = null;
-        var gate: c.dispatch_semaphore_t = null;
         var finished: std.atomic.Value(bool) = .init(false);
         var cleaned: std.atomic.Value(bool) = .init(false);
 
@@ -497,26 +506,27 @@ test "stop drains in-flight jobs and rejects submits until start" {
 
         fn handler(app: App) void {
             _ = c.dispatch_semaphore_signal(started);
-            _ = c.dispatch_semaphore_wait(gate, c.DISPATCH_TIME_FOREVER);
-            finished.store(true, .release);
-            // Re-submitting during shutdown must be ignored cleanly.
-            _ = submit(app.pid, .write);
-        }
-
-        fn releaseAfterDelay() void {
-            var ts: std.c.timespec = .{ .sec = 0, .nsec = 30 * std.time.ns_per_ms };
-            _ = std.c.nanosleep(&ts, null);
-            _ = c.dispatch_semaphore_signal(gate);
+            // Releasing before stop closes admission can enqueue a second
+            // handler that nobody will release. Wait for the actual boundary.
+            for (0..1000) |_| {
+                c.os_unfair_lock_lock(&g_lock);
+                const stopping = !g_accepting;
+                c.os_unfair_lock_unlock(&g_lock);
+                if (stopping) {
+                    finished.store(!submit(app.pid, .write), .release);
+                    return;
+                }
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+            }
         }
     };
     Probe.started = c.dispatch_semaphore_create(0);
-    Probe.gate = c.dispatch_semaphore_create(0);
     Probe.finished.store(false, .release);
     defer {
         setStopHandler(null);
         start();
         c.dispatch_release(.{ ._dsema = Probe.started });
-        c.dispatch_release(.{ ._dsema = Probe.gate });
     }
 
     const pid = 5020;
@@ -525,9 +535,6 @@ test "stop drains in-flight jobs and rejects submits until start" {
     setStopHandler(Probe.cleanup);
     try std.testing.expect(submit(pid, .write));
     _ = c.dispatch_semaphore_wait(Probe.started, c.DISPATCH_TIME_FOREVER);
-
-    const releaser = try std.Thread.spawn(.{}, Probe.releaseAfterDelay, .{});
-    defer releaser.join();
 
     stop();
     try std.testing.expect(Probe.finished.load(.acquire));
@@ -540,7 +547,6 @@ test "stop drains in-flight jobs and rejects submits until start" {
     Probe.cleaned.store(false, .release);
     try std.testing.expect(submit(pid, .write));
     _ = c.dispatch_semaphore_wait(Probe.started, c.DISPATCH_TIME_FOREVER);
-    _ = c.dispatch_semaphore_signal(Probe.gate);
     stop();
     try std.testing.expect(Probe.finished.load(.acquire));
     try std.testing.expect(Probe.cleaned.load(.acquire));

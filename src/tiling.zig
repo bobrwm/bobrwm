@@ -6,13 +6,14 @@ const std = @import("std");
 const build_config = @import("build_config.zig");
 const space_mod = @import("space.zig");
 const window_mod = @import("window.zig");
+const workspace_mod = @import("workspace.zig");
 
 const WindowId = window_mod.WindowId;
 const Frame = window_mod.Window.Frame;
 const SpaceKey = space_mod.Key;
 const NodeId = u16;
 
-pub const max_layouts = 80;
+pub const max_layouts = workspace_mod.max_workspaces;
 pub const max_windows = 1024;
 pub const max_nodes = max_windows * 2 - 1;
 
@@ -35,7 +36,7 @@ pub const LayoutEntry = struct {
     frame: Frame,
 };
 
-pub const LayoutKind = enum { bsp, monocle };
+pub const LayoutKind = enum { bsp, dwindle };
 
 pub const Event = union(enum) {
     clear,
@@ -53,8 +54,6 @@ pub const Event = union(enum) {
         window_id: WindowId,
         options: InsertOptions,
     },
-    rekey_layout: struct { source_key: SpaceKey, target_key: SpaceKey },
-    set_active: struct { space_key: SpaceKey, window_id: WindowId },
     replace_window_id: struct {
         space_key: SpaceKey,
         old_window_id: WindowId,
@@ -102,8 +101,6 @@ const max_split_ratio: f64 = 0.9;
 
 const Leaf = struct {
     window_id: WindowId,
-    previous: ?NodeId = null,
-    next: ?NodeId = null,
 };
 
 const Split = struct {
@@ -118,7 +115,6 @@ const Node = union(enum) { leaf: Leaf, split: Split };
 const LayoutState = struct {
     kind: LayoutKind,
     root: ?NodeId = null,
-    tail: ?NodeId = null,
     window_count: u16 = 0,
 };
 
@@ -160,13 +156,6 @@ pub fn reduce(model: *Self, event: Event) ?Effect {
                 return rejectionEffect(movement.target_key, movement.window_id, err);
             };
         },
-        .rekey_layout => |replacement| {
-            std.debug.assert(replacement.source_key.eql(replacement.target_key) or model.layoutKind(replacement.target_key) == null);
-            for (model.layouts[0..model.layout_count]) |*slot| {
-                if (slot.space_key.eql(replacement.source_key)) slot.space_key = replacement.target_key;
-            }
-        },
-        .set_active => |active| model.setActive(active.space_key, active.window_id),
         .replace_window_id => |replacement| {
             _ = model.replaceWindowId(replacement.space_key, replacement.old_window_id, replacement.new_window_id);
         },
@@ -212,35 +201,19 @@ pub fn windowCount(self: *const Self, space_key: SpaceKey) usize {
 pub fn firstWid(self: *const Self, space_key: SpaceKey) ?WindowId {
     const state = self.layoutState(space_key) orelse return null;
     const root = state.root orelse return null;
-    const node_id = switch (state.kind) {
-        .bsp => self.firstLeaf(root),
-        .monocle => root,
-    };
+    const node_id = self.firstLeaf(root);
     return self.nodes[node_id].leaf.window_id;
 }
 
 pub fn lastWid(self: *const Self, space_key: SpaceKey) ?WindowId {
     const state = self.layoutState(space_key) orelse return null;
     const root = state.root orelse return null;
-    const node_id = switch (state.kind) {
-        .bsp => self.lastLeaf(root),
-        .monocle => state.tail orelse root,
-    };
+    const node_id = self.lastLeaf(root);
     return self.nodes[node_id].leaf.window_id;
-}
-
-pub fn cycleFocus(self: *const Self, space_key: SpaceKey, window_id: WindowId, forward: bool) ?WindowId {
-    const state = self.layoutState(space_key) orelse return null;
-    if (state.kind != .monocle or state.window_count <= 1) return null;
-    const node_id = self.findWindowNode(state, window_id) orelse return null;
-    const leaf = self.nodes[node_id].leaf;
-    const next_id = if (forward) leaf.next orelse state.root.? else leaf.previous orelse state.tail.?;
-    return self.nodes[next_id].leaf.window_id;
 }
 
 pub fn hasParentSplit(self: *const Self, space_key: SpaceKey, window_id: WindowId) bool {
     const state = self.layoutState(space_key) orelse return false;
-    if (state.kind != .bsp) return false;
     const root = state.root orelse return false;
     return self.findParentSplit(root, window_id) != null;
 }
@@ -255,17 +228,7 @@ pub fn computeLayout(
     const state = self.layoutState(space_key) orelse return;
     std.debug.assert(output.capacity - output.items.len >= state.window_count);
     const root = state.root orelse return;
-    switch (state.kind) {
-        .bsp => self.applyBsp(root, frame, inner_gap, output),
-        .monocle => {
-            var node_id: ?NodeId = root;
-            while (node_id) |current| {
-                const leaf = self.nodes[current].leaf;
-                output.appendAssumeCapacity(.{ .wid = leaf.window_id, .frame = frame });
-                node_id = leaf.next;
-            }
-        },
-    }
+    self.applyBsp(root, frame, inner_gap, output);
 }
 
 pub fn entryAtPoint(
@@ -278,7 +241,6 @@ pub fn entryAtPoint(
     excluded_window_id: WindowId,
 ) ?LayoutEntry {
     const state = self.layoutState(space_key) orelse return null;
-    if (state.kind != .bsp) return null;
     const root = state.root orelse return null;
     return self.bspEntryAtPoint(root, frame, inner_gap, point_x, point_y, excluded_window_id);
 }
@@ -313,20 +275,10 @@ fn verify(self: *const Self) void {
         const state = slot.state orelse continue;
         std.debug.assert(state.window_count > 0);
 
-        switch (state.kind) {
-            .bsp => {
-                std.debug.assert(state.tail == null);
-                const counts = self.assertBspNode(state.root.?, &reachable, &window_ids, &window_count);
-                std.debug.assert(counts.windows == state.window_count);
-                std.debug.assert(counts.nodes == state.window_count * 2 - 1);
-                reachable_count += counts.nodes;
-            },
-            .monocle => {
-                const count = self.assertMonocle(state, &reachable, &window_ids, &window_count);
-                std.debug.assert(count == state.window_count);
-                reachable_count += count;
-            },
-        }
+        const counts = self.assertBspNode(state.root.?, &reachable, &window_ids, &window_count);
+        std.debug.assert(counts.windows == state.window_count);
+        std.debug.assert(counts.nodes == state.window_count * 2 - 1);
+        reachable_count += counts.nodes;
     }
 
     std.debug.assert(reachable_count == self.node_count);
@@ -344,21 +296,14 @@ fn insert(self: *Self, space_key: SpaceKey, kind: LayoutKind, window_id: WindowI
     if (slot.state == null) slot.state = .{ .kind = kind };
     if (slot.state.?.kind != kind) return error.LayoutKindMismatch;
 
-    switch (kind) {
-        .bsp => try self.insertBsp(&slot.state.?, window_id, options),
-        .monocle => try self.insertMonocle(&slot.state.?, window_id),
-    }
+    try self.insertBsp(&slot.state.?, window_id, options);
     slot.state.?.window_count += 1;
 }
 
 fn remove(self: *Self, space_key: SpaceKey, window_id: WindowId) void {
     const slot = self.layoutSlotMut(space_key) orelse return;
     const state = if (slot.state) |*value| value else return;
-    const removed = switch (state.kind) {
-        .bsp => self.removeBsp(state, window_id),
-        .monocle => self.removeMonocle(state, window_id),
-    };
-    if (!removed) return;
+    if (!self.removeBsp(state, window_id)) return;
     state.window_count -= 1;
     if (state.window_count == 0) slot.state = null;
 }
@@ -376,22 +321,6 @@ fn moveWindow(
 
     self.remove(source_key, window_id);
     try self.insert(target_key, kind, window_id, options);
-}
-
-fn setActive(self: *Self, space_key: SpaceKey, window_id: WindowId) void {
-    const state = self.layoutStateMut(space_key) orelse return;
-    if (state.kind != .monocle or state.root == null) return;
-    const node_id = self.findWindowNode(state, window_id) orelse return;
-    if (node_id == state.root.?) return;
-
-    const leaf = self.nodes[node_id].leaf;
-    if (leaf.previous) |previous| self.nodes[previous].leaf.next = leaf.next;
-    if (leaf.next) |next| self.nodes[next].leaf.previous = leaf.previous else state.tail = leaf.previous;
-
-    const old_root = state.root.?;
-    self.nodes[old_root].leaf.previous = node_id;
-    self.nodes[node_id].leaf = .{ .window_id = leaf.window_id, .next = old_root };
-    state.root = node_id;
 }
 
 fn replaceWindowId(self: *Self, space_key: SpaceKey, old_window_id: WindowId, new_window_id: WindowId) bool {
@@ -415,7 +344,6 @@ fn swapWindowIds(self: *Self, space_key: SpaceKey, first_window_id: WindowId, se
 
 fn adjustParentRatio(self: *Self, space_key: SpaceKey, window_id: WindowId, delta: f64) bool {
     const state = self.layoutState(space_key) orelse return false;
-    if (state.kind != .bsp) return false;
     const split_id = self.findParentSplit(state.root orelse return false, window_id) orelse return false;
     self.nodes[split_id].split.ratio = clampedRatio(self.nodes[split_id].split.ratio + delta);
     return true;
@@ -423,7 +351,6 @@ fn adjustParentRatio(self: *Self, space_key: SpaceKey, window_id: WindowId, delt
 
 fn setParentRatio(self: *Self, space_key: SpaceKey, window_id: WindowId, ratio: f64) bool {
     const state = self.layoutState(space_key) orelse return false;
-    if (state.kind != .bsp) return false;
     const split_id = self.findParentSplit(state.root orelse return false, window_id) orelse return false;
     self.nodes[split_id].split.ratio = clampedRatio(ratio);
     return true;
@@ -431,7 +358,6 @@ fn setParentRatio(self: *Self, space_key: SpaceKey, window_id: WindowId, ratio: 
 
 fn resizeWindow(self: *Self, space_key: SpaceKey, window_id: WindowId, delta: f64) void {
     const state = self.layoutState(space_key) orelse return;
-    if (state.kind != .bsp) return;
     const split_id = self.findParentSplit(state.root orelse return, window_id) orelse return;
     const split = &self.nodes[split_id].split;
     // Ratios describe the first child; growing the second child must subtract.
@@ -471,7 +397,6 @@ fn fitWindow(
     observed: Frame,
 ) bool {
     const state = self.layoutState(space_key) orelse return false;
-    if (state.kind != .bsp) return false;
     const root = state.root orelse return false;
     const owners = self.findEdgeOwners(root, window_id) orelse return false;
     const tile = self.findLeafFrame(root, root_frame, inner_gap, window_id).?;
@@ -577,25 +502,21 @@ fn ratioForEdge(split: Split, frame: Frame, inner_gap: f64, in_first: bool, edge
 
 fn mirror(self: *Self, space_key: SpaceKey, axis: Direction) void {
     const state = self.layoutState(space_key) orelse return;
-    if (state.kind != .bsp) return;
     if (state.root) |root| self.mirrorNode(root, axis);
 }
 
 fn equalize(self: *Self, space_key: SpaceKey, ratio: f64) void {
     const state = self.layoutState(space_key) orelse return;
-    if (state.kind != .bsp) return;
     if (state.root) |root| self.equalizeNode(root, clampedRatio(ratio));
 }
 
 fn balance(self: *Self, space_key: SpaceKey) void {
     const state = self.layoutState(space_key) orelse return;
-    if (state.kind != .bsp) return;
     if (state.root) |root| _ = self.balanceNode(root);
 }
 
 fn rotate(self: *Self, space_key: SpaceKey, degrees: i32) void {
     const state = self.layoutState(space_key) orelse return;
-    if (state.kind != .bsp) return;
     if (state.root) |root| self.rotateNode(root, degrees);
 }
 
@@ -605,14 +526,34 @@ fn insertBsp(self: *Self, state: *LayoutState, window_id: WindowId, options: Ins
         return;
     };
 
-    var target = if (options.anchor_wid) |anchor| self.findBspLeaf(root, anchor) else null;
-    if (target == null) {
-        var shallowest_depth: usize = std.math.maxInt(usize);
-        self.findShallowestLeaf(root, 0, &target, &shallowest_depth);
+    var target_id = root;
+    var direction: Direction = .horizontal;
+    switch (state.kind) {
+        .bsp => {
+            var target = if (options.anchor_wid) |anchor| self.findBspLeaf(root, anchor) else null;
+            if (target == null) {
+                var shallowest_depth: usize = std.math.maxInt(usize);
+                self.findShallowestLeaf(root, 0, &target, &shallowest_depth);
+            }
+            target_id = target.?;
+            direction = self.resolveSplitDirection(root, target_id, options);
+        },
+        .dwindle => {
+            // Follow the nested branch even after a mirror or rotation.
+            // Only the final pair needs the configured side to break a tie.
+            while (self.nodes[target_id] == .split) {
+                const split = self.nodes[target_id].split;
+                direction = toggleDirection(split.direction);
+                target_id = if (self.nodes[split.first] == .split)
+                    split.first
+                else if (self.nodes[split.second] == .split or options.child == .second)
+                    split.second
+                else
+                    split.first;
+            }
+        },
     }
-    const target_id = target.?;
     const existing = self.nodes[target_id].leaf;
-    const direction = self.resolveSplitDirection(root, target_id, options);
     const existing_id = try self.allocateNode(.{ .leaf = existing });
     errdefer self.releaseNode(existing_id);
     const inserted_id = try self.allocateNode(.{ .leaf = .{ .window_id = window_id } });
@@ -629,19 +570,25 @@ fn insertBsp(self: *Self, state: *LayoutState, window_id: WindowId, options: Ins
     } };
 }
 
-fn insertMonocle(self: *Self, state: *LayoutState, window_id: WindowId) !void {
-    const node_id = try self.allocateNode(.{ .leaf = .{ .window_id = window_id, .previous = state.tail } });
-    if (state.tail) |tail| self.nodes[tail].leaf.next = node_id else state.root = node_id;
-    state.tail = node_id;
-}
-
 const RemoveResult = struct { removed: bool, replacement: ?NodeId };
 
 fn removeBsp(self: *Self, state: *LayoutState, window_id: WindowId) bool {
     const root = state.root orelse return false;
+    var direction = if (self.nodes[root] == .split) self.nodes[root].split.direction else .horizontal;
     const result = self.removeBspNode(root, window_id);
     if (!result.removed) return false;
     state.root = result.replacement;
+    // Promoting a subtree shortens the chain by one. Restore alternating
+    // axes without losing ratios, rotations or window order.
+    if (state.kind == .dwindle) {
+        var current = state.root orelse return true;
+        while (self.nodes[current] == .split) {
+            const split = &self.nodes[current].split;
+            split.direction = direction;
+            direction = toggleDirection(direction);
+            current = if (self.nodes[split.first] == .split) split.first else split.second;
+        }
+    }
     return true;
 }
 
@@ -675,32 +622,9 @@ fn removeBspNode(self: *Self, node_id: NodeId, window_id: WindowId) RemoveResult
     }
 }
 
-fn removeMonocle(self: *Self, state: *LayoutState, window_id: WindowId) bool {
-    const node_id = self.findWindowNode(state, window_id) orelse return false;
-    const tail_id = state.tail.?;
-    if (node_id != tail_id) self.nodes[node_id].leaf.window_id = self.nodes[tail_id].leaf.window_id;
-
-    const tail = self.nodes[tail_id].leaf;
-    if (tail.previous) |previous| self.nodes[previous].leaf.next = null else state.root = null;
-    state.tail = tail.previous;
-    self.releaseNode(tail_id);
-    return true;
-}
-
 fn findWindowNode(self: *const Self, state: *const LayoutState, window_id: WindowId) ?NodeId {
     const root = state.root orelse return null;
-    return switch (state.kind) {
-        .bsp => self.findBspLeaf(root, window_id),
-        .monocle => blk: {
-            var node_id: ?NodeId = root;
-            while (node_id) |current| {
-                const leaf = self.nodes[current].leaf;
-                if (leaf.window_id == window_id) break :blk current;
-                node_id = leaf.next;
-            }
-            break :blk null;
-        },
-    };
+    return self.findBspLeaf(root, window_id);
 }
 
 fn containsWindow(self: *const Self, window_id: WindowId) bool {
@@ -884,7 +808,10 @@ fn bspEntryAtPoint(
 }
 
 fn splitFrames(frame: Frame, split: Split, inner_gap: f64) [2]Frame {
-    const half_gap = inner_gap / 2.0;
+    // Deep splits can be narrower than the gap. Keep both tiles positive.
+    const extent = if (split.direction == .horizontal) frame.width else frame.height;
+    const smaller = extent * @min(split.ratio, 1 - split.ratio);
+    const half_gap = @min(inner_gap / 2.0, @max(0, smaller - 1));
     var first = frame;
     var second = frame;
     switch (split.direction) {
@@ -925,7 +852,6 @@ fn assertBspNode(
 
     return switch (self.nodes[node_id]) {
         .leaf => |leaf| blk: {
-            std.debug.assert(leaf.previous == null and leaf.next == null);
             assertUniqueWindowId(window_ids, window_count, leaf.window_id);
             break :blk .{ .nodes = 1, .windows = 1 };
         },
@@ -943,36 +869,6 @@ fn assertBspNode(
     };
 }
 
-fn assertMonocle(
-    self: *const Self,
-    state: LayoutState,
-    reachable: *[max_nodes]bool,
-    window_ids: *[max_windows]WindowId,
-    window_count: *usize,
-) usize {
-    var count: usize = 0;
-    var previous: ?NodeId = null;
-    var node_id = state.root;
-    while (node_id) |current| {
-        std.debug.assert(current < self.nodes.len);
-        std.debug.assert(self.node_occupied[current]);
-        std.debug.assert(!reachable[current]);
-        reachable[current] = true;
-
-        const leaf = switch (self.nodes[current]) {
-            .leaf => |value| value,
-            .split => unreachable,
-        };
-        std.debug.assert(leaf.previous == previous);
-        assertUniqueWindowId(window_ids, window_count, leaf.window_id);
-        count += 1;
-        previous = current;
-        node_id = leaf.next;
-    }
-    std.debug.assert(previous == state.tail);
-    return count;
-}
-
 fn assertUniqueWindowId(window_ids: *[max_windows]WindowId, window_count: *usize, window_id: WindowId) void {
     std.debug.assert(window_id != 0);
     std.debug.assert(window_count.* < window_ids.len);
@@ -983,11 +879,6 @@ fn assertUniqueWindowId(window_ids: *[max_windows]WindowId, window_count: *usize
 
 fn layoutState(self: *const Self, space_key: SpaceKey) ?*const LayoutState {
     const slot = self.layoutSlot(space_key) orelse return null;
-    return if (slot.state) |*state| state else null;
-}
-
-fn layoutStateMut(self: *Self, space_key: SpaceKey) ?*LayoutState {
-    const slot = self.layoutSlotMut(space_key) orelse return null;
     return if (slot.state) |*state| state else null;
 }
 
@@ -1147,8 +1038,8 @@ test "resize grows either child at its nearest split and clamps both limits" {
     }
 }
 
-test "resize ignores missing windows, singleton BSP and monocle layouts" {
-    inline for (.{ LayoutKind.bsp, LayoutKind.monocle }) |kind| {
+test "resize ignores missing windows, singleton BSP and dwindle layouts" {
+    inline for (.{ LayoutKind.bsp, LayoutKind.dwindle }) |kind| {
         const original = reduceCopy(.{}, insertEvent(first_space, kind, 1)).model;
         inline for (.{ @as(WindowId, 1), @as(WindowId, 99) }) |window_id| {
             const resized = reduceCopy(original, .{ .resize_window = .{
@@ -1231,28 +1122,50 @@ test "fit ignores pure moves and clamps oversized growth" {
     try testing.expectApproxEqAbs(@as(f64, 100), frames[0].width, 0.001);
 }
 
-test "monocle reducer maintains focus order" {
-    var model = reduceCopy(.{}, insertEvent(first_space, .monocle, 1)).model;
-    model = reduceCopy(model, insertEvent(first_space, .monocle, 2)).model;
-    model = reduceCopy(model, insertEvent(first_space, .monocle, 3)).model;
-    model = reduceCopy(model, .{ .set_active = .{ .space_key = first_space, .window_id = 3 } }).model;
-    try testing.expectEqual(@as(?WindowId, 3), model.firstWid(first_space));
-    try testing.expectEqual(@as(?WindowId, 1), model.cycleFocus(first_space, 3, true));
-    try testing.expectEqual(@as(?WindowId, 2), model.cycleFocus(first_space, 3, false));
+test "Dwindle alternates axes down the nested branch regardless of BSP anchor" {
+    var model: Self = .{};
+    for (1..5) |id| {
+        var event = insertEvent(first_space, .dwindle, @intCast(id));
+        event.insert.options.anchor_wid = 1;
+        try testing.expect(model.reduce(event) == null);
+    }
+    var storage: [4]LayoutEntry = undefined;
+    var entries = std.ArrayList(LayoutEntry).initBuffer(&storage);
+    model.computeLayout(first_space, test_frame, 0, &entries);
+    try testing.expectEqualSlices(LayoutEntry, &.{
+        .{ .wid = 1, .frame = .{ .x = 0, .y = 0, .width = 500, .height = 800 } },
+        .{ .wid = 2, .frame = .{ .x = 500, .y = 0, .width = 500, .height = 400 } },
+        .{ .wid = 3, .frame = .{ .x = 500, .y = 400, .width = 250, .height = 400 } },
+        .{ .wid = 4, .frame = .{ .x = 750, .y = 400, .width = 250, .height = 400 } },
+    }, entries.items);
+
+    try testing.expect(model.reduce(.{ .remove = .{ .space_key = first_space, .window_id = 2 } }) == null);
+    try testing.expectEqual(@as(WindowId, 3), model.entryAtPoint(first_space, test_frame, 8, 900, 200, 0).?.wid);
+    try testing.expectEqual(@as(WindowId, 4), model.entryAtPoint(first_space, test_frame, 8, 600, 600, 0).?.wid);
 }
 
-test "monocle removal preserves swap-remove focus order" {
-    var model = reduceCopy(.{}, insertEvent(first_space, .monocle, 1)).model;
-    model = reduceCopy(model, insertEvent(first_space, .monocle, 2)).model;
-    model = reduceCopy(model, insertEvent(first_space, .monocle, 3)).model;
-    model = reduceCopy(model, .{ .remove = .{ .space_key = first_space, .window_id = 1 } }).model;
-    try testing.expectEqual(@as(?WindowId, 3), model.firstWid(first_space));
-    try testing.expectEqual(@as(?WindowId, 2), model.lastWid(first_space));
+test "Dwindle honors first-child placement and keeps deep tiles positive with gaps" {
+    var model: Self = .{};
+    var storage: [12]LayoutEntry = undefined;
+    for (1..storage.len + 1) |id| {
+        var event = insertEvent(first_space, .dwindle, @intCast(id));
+        event.insert.options.child = .first;
+        event.insert.options.split_ratio = 0.4;
+        try testing.expect(model.reduce(event) == null);
+    }
+    var entries = std.ArrayList(LayoutEntry).initBuffer(&storage);
+    model.computeLayout(first_space, test_frame, 16, &entries);
+    try testing.expectEqual(storage.len, entries.items.len);
+    try testing.expectEqual(@as(f64, 408), storage[11].frame.x);
+    for (entries.items, 0..) |entry, index| {
+        try testing.expectEqual(storage.len - index, entry.wid);
+        try testing.expect(entry.frame.width > 0 and entry.frame.height > 0);
+    }
 }
 
 test "rejected insertion leaves layout unchanged" {
     const model = reduceCopy(.{}, insertEvent(first_space, .bsp, 1)).model;
-    const transition = reduceCopy(model, insertEvent(first_space, .monocle, 2));
+    const transition = reduceCopy(model, insertEvent(first_space, .dwindle, 2));
     try testing.expect(transition.effect != null);
     try testing.expectEqual(LayoutKind.bsp, transition.model.layoutKind(first_space).?);
     try testing.expectEqual(@as(usize, 1), transition.model.windowCount(first_space));
@@ -1278,7 +1191,7 @@ test "window movement is atomic across layouts" {
 test "layout model copies do not share nodes" {
     const original = reduceCopy(.{}, insertEvent(first_space, .bsp, 1)).model;
     var copied = reduceCopy(original, insertEvent(first_space, .bsp, 2)).model;
-    copied = reduceCopy(copied, insertEvent(second_space, .monocle, 3)).model;
+    copied = reduceCopy(copied, insertEvent(second_space, .dwindle, 3)).model;
     try testing.expectEqual(@as(usize, 1), original.windowCount(first_space));
     try testing.expectEqual(@as(usize, 2), copied.windowCount(first_space));
     try testing.expectEqual(@as(usize, 1), copied.windowCount(second_space));

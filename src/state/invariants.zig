@@ -83,7 +83,7 @@ fn verifyModel(model: *const Model) void {
     std.debug.assert(model.workspace_topology.display_count <= model.workspace_topology.displays.len);
     for (model.workspace_topology.displays[0..model.workspace_topology.display_count], 0..) |display, index| {
         std.debug.assert(display.display_id != 0);
-        std.debug.assert(display.active_workspace_id != 0);
+        std.debug.assert(model.spaceForWorkspace(display.display_id, display.active_workspace_id) != null);
         for (model.workspace_topology.displays[0..index]) |prior| {
             std.debug.assert(prior.display_id != display.display_id);
             std.debug.assert(prior.active_workspace_id != display.active_workspace_id);
@@ -92,62 +92,6 @@ fn verifyModel(model: *const Model) void {
     if (model.workspace_topology.focused_display_id) |display_id| {
         std.debug.assert(model.workspace_topology.findDisplay(display_id) != null);
     }
-    std.debug.assert(model.native_topology.display_count <= model.native_topology.displays.len);
-    for (model.native_topology.displays[0..model.native_topology.display_count], 0..) |display, index| {
-        std.debug.assert(display.display_id != 0);
-        std.debug.assert(display.observed_space_id != 0);
-        std.debug.assert(display.space_count <= display.spaces.len);
-        for (model.native_topology.displays[0..index]) |prior| {
-            std.debug.assert(prior.display_id != display.display_id);
-        }
-        for (display.spaces[0..display.space_count], 0..) |space, space_index| {
-            std.debug.assert(space.id != 0);
-            std.debug.assert(space.workspace_id != 0);
-            for (display.spaces[0..space_index]) |prior| {
-                std.debug.assert(prior.id != space.id);
-                std.debug.assert(prior.workspace_id != space.workspace_id);
-            }
-        }
-    }
-    if (model.native_topology.display_count > 0) {
-        var physical_space_count: u8 = 0;
-        for (model.native_topology.displays[0..model.native_topology.display_count]) |display| {
-            for (display.spaces[0..display.space_count]) |space| {
-                const space_ref = model.space(.{ .id = space.id }).?;
-                std.debug.assert(space_ref.workspace_id == space.workspace_id);
-                std.debug.assert(space_ref.display_id == display.display_id);
-                physical_space_count += 1;
-            }
-        }
-        std.debug.assert(model.spaces.space_count == physical_space_count);
-    }
-    if (model.pending_switch) |pending| {
-        std.debug.assert(pending.epoch != 0);
-        pending.request.target.assertValid();
-        std.debug.assert(pending.request.target.key.id != 0);
-        if (model.observation_timer) |timer| std.debug.assert(timer.epoch == pending.epoch);
-    }
-    if (model.queued_switch) |queued| {
-        queued.target.assertValid();
-        std.debug.assert(queued.target.key.id != 0);
-    }
-    if (model.pending_native_workspace_move) |pending| {
-        std.debug.assert(pending.epoch != 0);
-        std.debug.assert(pending.source.key.id != 0);
-        std.debug.assert(pending.target.key.id != 0);
-        std.debug.assert(!pending.source.key.eql(pending.target.key));
-        std.debug.assert(pending.source.display_id != pending.target.display_id);
-        std.debug.assert(model.workspace_transition != null);
-        std.debug.assert(model.workspace_transition.?.epoch == pending.epoch);
-        std.debug.assert(pending.step_count > 0);
-        if (pending.observe_at_ms) |observe_at_ms| {
-            std.debug.assert(pending.has_started);
-            std.debug.assert(observe_at_ms <= pending.deadline_at_ms);
-        }
-        if (pending.backfill) |backfill| {
-            std.debug.assert(backfill.workspace_id != pending.source.workspace_id);
-        }
-    }
     if (model.workspace_transition) |workspace_transition| {
         std.debug.assert(workspace_transition.epoch != 0);
         workspace_transition.target.assertValid();
@@ -155,20 +99,6 @@ fn verifyModel(model: *const Model) void {
         std.debug.assert(target.display_id == workspace_transition.target.display_id);
         std.debug.assert(target.workspace_id == workspace_transition.target.workspace_id);
         std.debug.assert(workspace_transition.deadline_at_ms >= workspace_transition.started_at_ms);
-    }
-    std.debug.assert(model.pending_native_window_moves.count <= model.pending_native_window_moves.entries.len);
-    for (model.pending_native_window_moves.items(), 0..) |pending, index| {
-        std.debug.assert(pending.window_id != 0);
-        std.debug.assert(pending.epoch != 0);
-        std.debug.assert(pending.attempts_remaining > 0);
-        std.debug.assert(pending.source.key.id != 0);
-        std.debug.assert(pending.target.key.id != 0);
-        std.debug.assert(!pending.source.key.eql(pending.target.key));
-        std.debug.assert(model.space(pending.source.key) != null);
-        std.debug.assert(model.space(pending.target.key) != null);
-        for (model.pending_native_window_moves.items()[0..index]) |prior| {
-            std.debug.assert(prior.window_id != pending.window_id);
-        }
     }
     std.debug.assert(model.pending_focus.count <= model.pending_focus.entries.len);
     std.debug.assert(model.pending_focus.next_sequence != 0);

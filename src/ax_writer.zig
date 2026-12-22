@@ -66,7 +66,16 @@ const Pending = struct {
     wid: u32,
     frame: Frame,
     write: Write,
+    placement: bool = false,
 };
+
+const InFlight = struct {
+    wid: u32 = 0,
+    // Invalidation revokes publication, but busy must still cover the AX call.
+    readback_pid: ?i32 = null,
+};
+
+const Readback = struct { pid: i32, wid: u32, frame: Frame };
 
 const CachedElement = struct {
     wid: u32,
@@ -108,6 +117,9 @@ var g_apps: [app_queue.max_apps]App = @splat(.{});
 var g_animation_holds: [app_queue.max_apps]AnimationHold = @splat(.{});
 var g_pending: [max_pending]Pending = undefined;
 var g_pending_count: usize = 0;
+var g_in_flight: [app_queue.max_apps]InFlight = @splat(.{});
+var g_readbacks: [@import("state/window_catalog.zig").max_managed_windows]Readback = undefined;
+var g_readback_count: usize = 0;
 var g_on_failure: ?FailureFn = null;
 var g_activate: ?ActivateFn = null;
 
@@ -154,33 +166,134 @@ fn stopApp(app: app_queue.App) void {
 /// Queue `frame` for `wid`. Returns false only when the tables are full, in
 /// which case nothing was queued and the caller must not record an intent.
 pub fn write(pid: i32, wid: u32, frame: Frame, kind: Write) bool {
-    std.debug.assert(pid > 0);
+    return submit(.{ .pid = pid, .wid = wid, .frame = frame, .write = kind });
+}
+
+/// Workspace placements replace pending geometry. The caller verifies the
+/// result after busy clears; a failed park must not replace the layout frame.
+pub fn place(pid: i32, wid: u32, frame: Frame, position_only: bool) bool {
+    return submit(.{ .pid = pid, .wid = wid, .frame = frame, .write = if (position_only) .position_only else .frame, .placement = true });
+}
+
+/// Includes writes already removed from the pending table but still in AX.
+pub fn busy(wid: u32) bool {
     std.debug.assert(wid > 0);
-    std.debug.assert(kind.position or kind.size);
-    if (kind.size and (frame.width <= 0 or frame.height <= 0)) return false;
+    c.os_unfair_lock_lock(&g_lock);
+    defer c.os_unfair_lock_unlock(&g_lock);
+    for (&g_in_flight) |flight| if (flight.wid == wid) return true;
+    return pendingIndex(wid) != null;
+}
 
-    if (!queuePending(pid, wid, frame, kind)) return false;
-    if (app_queue.submit(pid, .write)) return true;
+/// Success reports AX acceptance, not whether the app clamped the result.
+pub const Restore = struct {
+    pid: i32,
+    wid: u32,
+    frame: Frame,
+    success: bool = false,
+};
 
-    forgetWindow(wid);
+/// Only before normal writes start or after app_queue.stop(). Join the batch
+/// before discovery or teardown can race restoration of journaled windows.
+pub fn restoreBatch(requests: []Restore) void {
+    for (requests) |*request| request.success = false;
+    if (requests.len == 0) return;
+    const group = c.dispatch_group_create() orelse return;
+    defer c.dispatch_release(.{ ._dg = group });
+
+    // Limit simultaneous queue reservations even for a large journal.
+    var remaining = requests;
+    while (remaining.len != 0) {
+        const batch = remaining[0..@min(remaining.len, app_queue.max_apps)];
+        var queues: [app_queue.max_apps]c.dispatch_queue_t = @splat(null);
+        for (batch, 0..) |*request, index| {
+            if (request.pid <= 0 or request.wid == 0) continue;
+            const queue = app_queue.retainRecoveryQueue(request.pid) orelse continue;
+            queues[index] = queue;
+            c.dispatch_group_async_f(group, queue, request, runRestore);
+        }
+        _ = c.dispatch_group_wait(group, c.DISPATCH_TIME_FOREVER);
+        for (queues) |queue| if (queue != null) app_queue.releaseQueue(queue);
+        remaining = remaining[batch.len..];
+    }
+}
+
+fn runRestore(context: ?*anyopaque) callconv(.c) void {
+    const request: *Restore = @ptrCast(@alignCast(context.?));
+    request.success = restoreWindow(request.pid, request.wid, request.frame);
+}
+
+fn restoreWindow(pid: i32, wid: u32, frame: Frame) bool {
+    if (pid <= 0 or wid == 0 or frame.width <= 0 or frame.height <= 0) return false;
+    const strings = ax.strings() orelse return false;
+    const ax_app = c.AXUIElementCreateApplication(pid) orelse return false;
+    defer c.CFRelease(@ptrCast(ax_app));
+    if (c.AXUIElementSetMessagingTimeout(ax_app, 0.1) != c.kAXErrorSuccess) return false;
+
+    var state: App = .{};
+    const suspended = suspendEnhancedUi(&state, ax_app, strings);
+    defer if (suspended) {
+        _ = c.AXUIElementSetAttributeValue(ax_app, strings.enhanced_ui_attr, c.kCFBooleanTrue);
+    };
+    var observed: ?Frame = null;
+    if (!applyPlacement(ax_app, strings, .{ .pid = pid, .wid = wid, .frame = frame, .write = .frame, .placement = true }, 0.1, &observed)) return false;
+    return (observed orelse return false).approxEqual(frame, Frame.tolerance);
+}
+
+/// Snapshot of the latest placement, never a synchronous AX query.
+pub fn readFrame(pid: i32, wid: u32) ?Frame {
+    c.os_unfair_lock_lock(&g_lock);
+    defer c.os_unfair_lock_unlock(&g_lock);
+    for (g_readbacks[0..g_readback_count]) |entry| {
+        if (entry.pid == pid and entry.wid == wid) return entry.frame;
+    }
+    return null;
+}
+
+fn readPlacement(element: c.AXUIElementRef, strings: *const ax.AxStrings) ?Frame {
+    if (c.AXUIElementSetMessagingTimeout(element, 0.02) != c.kAXErrorSuccess) return null;
+    var position: c.CFTypeRef = null;
+    if (c.AXUIElementCopyAttributeValue(element, strings.position_attr, &position) != c.kAXErrorSuccess or position == null) return null;
+    defer c.CFRelease(position);
+    var size: c.CFTypeRef = null;
+    if (c.AXUIElementCopyAttributeValue(element, strings.size_attr, &size) != c.kAXErrorSuccess or size == null) return null;
+    defer c.CFRelease(size);
+    if (c.CFGetTypeID(position) != c.AXValueGetTypeID() or c.CFGetTypeID(size) != c.AXValueGetTypeID()) return null;
+    var point: c.CGPoint = undefined;
+    var extent: c.CGSize = undefined;
+    if (c.AXValueGetValue(@ptrCast(position), c.kAXValueTypeCGPoint, &point) == 0 or
+        c.AXValueGetValue(@ptrCast(size), c.kAXValueTypeCGSize, &extent) == 0) return null;
+    return .{ .x = point.x, .y = point.y, .width = extent.width, .height = extent.height };
+}
+
+fn submit(request: Pending) bool {
+    std.debug.assert(request.pid > 0);
+    std.debug.assert(request.wid > 0);
+    std.debug.assert(request.write.position or request.write.size);
+    if (request.write.size and (request.frame.width <= 0 or request.frame.height <= 0)) return false;
+
+    if (!queuePending(request)) return false;
+    if (app_queue.submit(request.pid, .write)) return true;
+
+    forgetWindow(request.wid);
     return false;
 }
 
-fn queuePending(pid: i32, wid: u32, frame: Frame, kind: Write) bool {
+fn queuePending(request: Pending) bool {
     c.os_unfair_lock_lock(&g_lock);
     defer c.os_unfair_lock_unlock(&g_lock);
 
-    if (pendingIndex(wid)) |index| {
-        const pending = &g_pending[index];
-        pending.frame = frame;
-        pending.write = pending.write.merge(kind);
-        pending.pid = pid;
+    invalidateWindowLocked(request.wid);
+    if (pendingIndex(request.wid)) |index| {
+        const older = g_pending[index];
+        g_pending[index] = request;
+        // Never carry a resize into a park, or a parked origin into a resize.
+        if (!older.placement and !request.placement) g_pending[index].write = older.write.merge(request.write);
     } else {
         if (g_pending_count == max_pending) {
-            log.warn("writer queue full; dropping write wid={d} pid={d}", .{ wid, pid });
+            log.warn("writer queue full; dropping write wid={d} pid={d}", .{ request.wid, request.pid });
             return false;
         }
-        g_pending[g_pending_count] = .{ .pid = pid, .wid = wid, .frame = frame, .write = kind };
+        g_pending[g_pending_count] = request;
         g_pending_count += 1;
     }
     return true;
@@ -212,12 +325,36 @@ pub fn focus(pid: i32, wid: u32, is_same_process: bool) bool {
     return false;
 }
 
+/// An empty workspace has no replacement focus job to supersede the last
+/// one. Invalidate both queued requests and delayed same-app activation.
+pub fn cancelFocus() void {
+    c.os_unfair_lock_lock(&g_lock);
+    defer c.os_unfair_lock_unlock(&g_lock);
+    g_focus_sequence += 1;
+    g_focus = null;
+}
+
 /// Drop writes still queued for a destroyed window. One already executing
 /// fails against the dead element without being reported for a new owner.
 pub fn forgetWindow(wid: u32) void {
     c.os_unfair_lock_lock(&g_lock);
     defer c.os_unfair_lock_unlock(&g_lock);
+    invalidateWindowLocked(wid);
     if (pendingIndex(wid)) |index| removePending(index);
+}
+
+fn invalidateWindowLocked(wid: u32) void {
+    for (&g_in_flight) |*flight| {
+        if (flight.wid == wid) flight.readback_pid = null;
+    }
+    for (g_readbacks[0..g_readback_count], 0..) |entry, index| {
+        if (entry.wid == wid) return removeReadback(index);
+    }
+}
+
+fn removeReadback(index: usize) void {
+    g_readback_count -= 1;
+    g_readbacks[index] = g_readbacks[g_readback_count];
 }
 
 /// Drop queued writes and focus for a terminated app. Its cached elements are
@@ -230,6 +367,13 @@ pub fn forgetApp(pid: i32) void {
     var index: usize = 0;
     while (index < g_pending_count) {
         if (g_pending[index].pid == pid) removePending(index) else index += 1;
+    }
+    for (&g_in_flight) |*flight| {
+        if (flight.readback_pid == pid) flight.readback_pid = null;
+    }
+    index = 0;
+    while (index < g_readback_count) {
+        if (g_readbacks[index].pid == pid) removeReadback(index) else index += 1;
     }
     if (hasFocusFor(pid)) g_focus = null;
     if (findAnimationHoldLocked(pid)) |hold| hold.* = .{};
@@ -294,13 +438,29 @@ fn removePending(index: usize) void {
     if (index != g_pending_count) g_pending[index] = g_pending[g_pending_count];
 }
 
-fn takePending(pid: i32) ?Pending {
+fn takePending(app: app_queue.App) ?Pending {
+    c.os_unfair_lock_lock(&g_lock);
+    defer c.os_unfair_lock_unlock(&g_lock);
+    std.debug.assert(g_in_flight[app.index].wid == 0);
     for (g_pending[0..g_pending_count], 0..) |pending, index| {
-        if (pending.pid != pid) continue;
+        if (pending.pid != app.pid) continue;
+        g_in_flight[app.index] = .{ .wid = pending.wid, .readback_pid = if (pending.placement) app.pid else null };
         removePending(index);
         return pending;
     }
     return null;
+}
+
+fn finishWrite(index: usize, readback: ?Frame) void {
+    c.os_unfair_lock_lock(&g_lock);
+    defer c.os_unfair_lock_unlock(&g_lock);
+    const flight = g_in_flight[index];
+    g_in_flight[index] = .{};
+    const pid = flight.readback_pid orelse return;
+    const frame = readback orelse return;
+    if (g_readback_count == g_readbacks.len) removeReadback(0);
+    g_readbacks[g_readback_count] = .{ .pid = pid, .wid = flight.wid, .frame = frame };
+    g_readback_count += 1;
 }
 
 /// The app's queue-confined state, reset when its slot passed to a new
@@ -319,7 +479,14 @@ fn appState(app: app_queue.App) *App {
 fn runWrites(app: app_queue.App) void {
     const state = appState(app);
     const strings = ax.strings().?;
-    const ax_app = c.AXUIElementCreateApplication(app.pid) orelse return;
+    const ax_app = c.AXUIElementCreateApplication(app.pid) orelse {
+        // No burst will resubmit this work. Don't leave busy stuck forever.
+        while (takePending(app)) |request| {
+            defer finishWrite(app.index, null);
+            if (!request.placement and !request.write.quiet) reportFailure(request);
+        }
+        return;
+    };
     defer c.CFRelease(@ptrCast(ax_app));
     _ = c.AXUIElementSetMessagingTimeout(ax_app, messaging_timeout_seconds);
 
@@ -328,15 +495,17 @@ fn runWrites(app: app_queue.App) void {
     // and across animation ticks, restoring it once both drain.
     const deadline_ns = osutil.nanoTimestamp() + 8 * std.time.ns_per_ms;
     for (0..8) |_| {
-        c.os_unfair_lock_lock(&g_lock);
-        const pending = takePending(app.pid);
-        c.os_unfair_lock_unlock(&g_lock);
-        const write_request = pending orelse break;
+        const write_request = takePending(app) orelse break;
+        var readback: ?Frame = null;
+        defer finishWrite(app.index, readback);
 
         if (!state.enhanced_ui_suspended) {
             state.enhanced_ui_suspended = suspendEnhancedUi(state, ax_app, strings);
         }
-        if (!applyPending(state, app.pid, strings, write_request) and !write_request.write.quiet) {
+        if (write_request.placement) {
+            if (!applyPlacement(ax_app, strings, write_request, messaging_timeout_seconds, &readback))
+                log.debug("placement skipped or rejected wid={d} pid={d}", .{ write_request.wid, app.pid });
+        } else if (!applyPending(state, app.pid, strings, write_request) and !write_request.write.quiet) {
             reportFailure(write_request);
         }
         if (osutil.nanoTimestamp() >= deadline_ns) break;
@@ -447,6 +616,29 @@ fn suspendEnhancedUi(app: *App, ax_app: c.AXUIElementRef, strings: *const ax.AxS
     return true;
 }
 
+fn applyPlacement(ax_app: c.AXUIElementRef, strings: *const ax.AxStrings, pending: Pending, timeout: f32, readback: *?Frame) bool {
+    // A cached window can now be a background tab. Check the current AXWindows
+    // list and visibility at execution time, not when the request was queued.
+    const element = resolveWindow(pending.pid, pending.wid, timeout) orelse return false;
+    defer c.CFRelease(@ptrCast(element));
+    if (!attributeOff(ax_app, strings.hidden_attr) or !attributeOff(element, strings.minimized_attr) or
+        !attributeOff(element, strings.fullscreen_attr)) return false;
+    const result = writeGeometry(element, strings, pending.frame, pending.write);
+    readback.* = readPlacement(element, strings);
+    return result == c.kAXErrorSuccess;
+}
+
+fn attributeOff(element: c.AXUIElementRef, attr: c.CFStringRef) bool {
+    var value: c.CFTypeRef = null;
+    const err = c.AXUIElementCopyAttributeValue(element, attr, &value);
+    // Some windows lack fullscreen support. A timeout is not evidence of that.
+    if (err == c.kAXErrorAttributeUnsupported) return attr == ax.strings().?.fullscreen_attr;
+    if (err != c.kAXErrorSuccess) return false;
+    const ref = value orelse return false;
+    defer c.CFRelease(ref);
+    return c.CFEqual(ref, @ptrCast(c.kCFBooleanFalse)) != 0;
+}
+
 fn applyPending(app: *App, pid: i32, strings: *const ax.AxStrings, pending: Pending) bool {
     const cached = windowElement(app, pid, pending.wid) orelse return false;
     const err = writeGeometry(cached, strings, pending.frame, pending.write);
@@ -519,7 +711,7 @@ fn windowElement(app: *App, pid: i32, wid: u32) ?c.AXUIElementRef {
     if (slot.*) |entry| {
         if (entry.wid == wid) return entry.element;
     }
-    const resolved = resolveWindow(pid, wid) orelse return null;
+    const resolved = resolveWindow(pid, wid, messaging_timeout_seconds) orelse return null;
     if (slot.*) |evicted| c.CFRelease(@ptrCast(evicted.element));
     slot.* = .{ .wid = wid, .element = resolved };
     return resolved;
@@ -535,11 +727,11 @@ fn forgetElement(app: *App, wid: u32) void {
 
 /// Retained element for `wid` from the app's AXWindows list. Kept separate
 /// from ax.findWindow, whose call accounting belongs to the main thread.
-fn resolveWindow(pid: i32, wid: u32) ?c.AXUIElementRef {
+fn resolveWindow(pid: i32, wid: u32, timeout: f32) ?c.AXUIElementRef {
     const strings = ax.strings().?;
     const ax_app = c.AXUIElementCreateApplication(pid) orelse return null;
     defer c.CFRelease(@ptrCast(ax_app));
-    _ = c.AXUIElementSetMessagingTimeout(ax_app, messaging_timeout_seconds);
+    if (c.AXUIElementSetMessagingTimeout(ax_app, timeout) != c.kAXErrorSuccess) return null;
 
     var windows: c.CFArrayRef = null;
     if (c.AXUIElementCopyAttributeValue(ax_app, strings.windows_attr, @ptrCast(&windows)) != c.kAXErrorSuccess) return null;
@@ -547,17 +739,120 @@ fn resolveWindow(pid: i32, wid: u32) ?c.AXUIElementRef {
     defer c.CFRelease(@ptrCast(windows_ref));
 
     const count = c.CFArrayGetCount(windows_ref);
+    const deadline = osutil.nanoTimestamp() + @as(i128, @intFromFloat(timeout * std.time.ns_per_s));
     var index: c.CFIndex = 0;
     while (index < count) : (index += 1) {
+        if (osutil.nanoTimestamp() >= deadline) return null;
         const candidate: c.AXUIElementRef = @ptrCast(c.CFArrayGetValueAtIndex(windows_ref, index) orelse continue);
+        if (c.AXUIElementSetMessagingTimeout(candidate, timeout) != c.kAXErrorSuccess) continue;
         var candidate_wid: u32 = 0;
         if (_AXUIElementGetWindow(candidate, &candidate_wid) != c.kAXErrorSuccess) continue;
         if (candidate_wid != wid) continue;
         _ = c.CFRetain(@ptrCast(candidate));
-        _ = c.AXUIElementSetMessagingTimeout(candidate, messaging_timeout_seconds);
         return candidate;
     }
     return null;
+}
+
+test "empty workspace supersedes queued and in-flight focus without a replacement" {
+    const request: Focus = .{ .pid = 9013, .wid = 42, .is_same_process = true, .sequence = g_focus_sequence };
+    g_focus = request;
+    cancelFocus();
+    try std.testing.expect(takeFocus(request.pid) == null);
+    try std.testing.expect(g_focus_sequence != request.sequence);
+}
+
+test "placement replaces queued resize while ordinary writes still merge" {
+    const app: app_queue.App = .{ .pid = 9010, .index = 0, .generation = 1 };
+    defer forgetApp(app.pid);
+    defer finishWrite(app.index, null);
+    const frame: Frame = .{ .x = 10, .y = 10, .width = 400, .height = 300 };
+    var request: Pending = .{ .pid = app.pid, .wid = 42, .frame = frame, .write = .frame };
+    try std.testing.expect(queuePending(request));
+    request.placement = true;
+    request.write = .position_only;
+    request.frame.x = -399;
+    try std.testing.expect(queuePending(request));
+    try std.testing.expectEqual(request, takePending(app).?);
+    finishWrite(app.index, null);
+
+    request.placement = false;
+    request.frame = frame;
+    request.write = .size_only;
+    try std.testing.expect(queuePending(request));
+    request.write = .position_only;
+    try std.testing.expect(queuePending(request));
+    const merged = takePending(app).?;
+    try std.testing.expect(merged.write.position and merged.write.size);
+}
+
+test "busy has no gap across dequeue, replacement and completion" {
+    const app: app_queue.App = .{ .pid = 9011, .index = 0, .generation = 1 };
+    defer forgetApp(app.pid);
+    defer finishWrite(app.index, null);
+    const frame: Frame = .{ .x = 10, .y = 10, .width = 400, .height = 300 };
+    var request: Pending = .{ .pid = app.pid, .wid = 43, .frame = frame, .write = .frame };
+    try std.testing.expect(queuePending(request));
+    try std.testing.expect(busy(request.wid));
+    _ = takePending(app).?;
+    try std.testing.expect(busy(request.wid));
+    request.placement = true;
+    request.frame.x = -399;
+    request.write = .position_only;
+    try std.testing.expect(queuePending(request));
+    request.frame = frame;
+    request.write = .frame;
+    try std.testing.expect(queuePending(request));
+    finishWrite(app.index, null);
+    try std.testing.expect(busy(request.wid));
+    try std.testing.expectEqual(request, takePending(app).?);
+    forgetWindow(request.wid);
+    try std.testing.expect(busy(request.wid));
+    finishWrite(app.index, null);
+    try std.testing.expect(!busy(request.wid));
+}
+
+test "readback belongs only to the latest placement and live owner" {
+    const app: app_queue.App = .{ .pid = 9012, .index = 0, .generation = 1 };
+    defer forgetApp(app.pid);
+    defer finishWrite(app.index, null);
+    const home: Frame = .{ .x = 10, .y = 10, .width = 400, .height = 300 };
+    var request: Pending = .{ .pid = app.pid, .wid = 44, .frame = home, .write = .frame, .placement = true };
+    try std.testing.expect(queuePending(request));
+    _ = takePending(app).?;
+    finishWrite(app.index, home);
+    try std.testing.expectEqual(home, readFrame(app.pid, request.wid).?);
+    try std.testing.expect(readFrame(app.pid + 1, request.wid) == null);
+    try std.testing.expect(readFrame(app.pid, request.wid + 1) == null);
+
+    request.frame.x = -399;
+    try std.testing.expect(queuePending(request));
+    try std.testing.expect(readFrame(app.pid, request.wid) == null);
+    const park = takePending(app).?;
+    request.frame = home;
+    try std.testing.expect(queuePending(request));
+    finishWrite(app.index, park.frame);
+    try std.testing.expect(readFrame(app.pid, request.wid) == null);
+    _ = takePending(app).?;
+    forgetWindow(request.wid);
+    finishWrite(app.index, home);
+    try std.testing.expect(readFrame(app.pid, request.wid) == null);
+}
+
+test "recovery after drain rejects invalid frames without reopening submission" {
+    app_queue.stop();
+    defer app_queue.start();
+    const pid = 9013;
+    defer app_queue.forget(pid);
+    // Zero width fails worker validation before any AX calls.
+    const invalid: Frame = .{ .x = 10, .y = 10, .width = 0, .height = 300 };
+    var requests = [_]Restore{
+        .{ .pid = pid, .wid = 45, .frame = invalid, .success = true },
+        .{ .pid = pid, .wid = 46, .frame = invalid, .success = true },
+    };
+    restoreBatch(&requests);
+    for (requests) |request| try std.testing.expect(!request.success);
+    try std.testing.expect(app_queue.retainQueue(pid) == null);
 }
 
 test "finishWriteBurst holds AXEnhancedUserInterface suspended across animations and restores after end" {

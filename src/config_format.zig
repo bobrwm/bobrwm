@@ -323,7 +323,7 @@ test "user values round-trip and only changes are written" {
             .{ .app_id = "com.tinyspeck.slackmacgap", .workspace = 3 },
         },
         .gaps = .{ .inner = 8, .outer = .{ .top = 30 } },
-        .layout = .monocle,
+        .layout = .dwindle,
     };
     const source = try render(arena.allocator(), &cfg, null, .{ .all_settings = false });
     try std.testing.expectEqualStrings(
@@ -335,7 +335,7 @@ test "user values round-trip and only changes are written" {
         \\      top = 30,
         \\    },
         \\  },
-        \\  layout = "monocle",
+        \\  layout = "dwindle",
         \\}
         \\
         \\bobrwm.keymap.set("alt+shift+h", "swap_left")

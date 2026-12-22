@@ -19,10 +19,5 @@ pub fn reduceInput(model: *const Model, input: SwipeInput) SwipeReduction {
 
 fn adjacentWorkspace(model: *const Model, direction: model_mod.swipe.Direction) ?model_mod.SpaceRef {
     const display_id = model.focusedDisplay() orelse return null;
-    const workspace_id = model.desiredWorkspace(display_id) orelse return null;
-    const target_id = switch (direction) {
-        .previous => if (workspace_id > 1) workspace_id - 1 else return null,
-        .next => workspace_id +| 1,
-    };
-    return model.logicalWorkspace(target_id);
+    return model.adjacentWorkspace(display_id, direction);
 }

@@ -585,23 +585,23 @@ test "the settings window writes only what it changed" {
     defer t.arena.deinit();
     const arena = t.arena.allocator();
     const lua = "bobrwm.settings.set('gaps.inner', 8) bobrwm.app_rules.add{ app = 'com.apple.finder', float = true }";
-    const current = (try t.run(.{ .lua = lua, .json = "{ \"settings\": { \"layout\": \"monocle\" } }" })).config;
+    const current = (try t.run(.{ .lua = lua, .json = "{ \"settings\": { \"layout\": \"dwindle\" } }" })).config;
 
     var next = current;
     next.gaps.outer.top = 30;
     next.dimmed_inactive.level = 0.4;
     next.app_rules = &.{ current.app_rules[0], .{ .app_id = "com.apple.Safari", .workspace = 2 } };
-    const json = try editSettings(arena, "{ \"settings\": { \"layout\": \"monocle\" } }", &current, &next);
+    const json = try editSettings(arena, "{ \"settings\": { \"layout\": \"dwindle\" } }", &current, &next);
 
     // Unchanged values stay with the layer that set them.
     try std.testing.expect(std.mem.indexOf(u8, json, "\"inner\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"layout\": \"monocle\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"layout\": \"dwindle\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"level\": 0.4") != null);
 
     const merged = try t.run(.{ .lua = lua, .json = json });
     try std.testing.expectEqual(8, merged.config.gaps.inner);
     try std.testing.expectEqual(30, merged.config.gaps.outer.top);
-    try std.testing.expectEqual(.monocle, merged.config.layout);
+    try std.testing.expectEqual(.dwindle, merged.config.layout);
     try std.testing.expectEqual(2, merged.config.workspaceForApp("com.apple.Safari").?);
     try std.testing.expect(merged.config.shouldFloatApp("com.apple.finder"));
     try std.testing.expectEqual(.settings_ui, merged.origins.gaps.outer.top.kind);
@@ -645,7 +645,7 @@ test "editing mixed dotted settings preserves unrelated precedence" {
     const arena = t.arena.allocator();
     const lua = "bobrwm.settings.set{ gaps = { inner = 7, outer = { left = 11 } } }";
     const existing =
-        \\{"settings":{"layout":"monocle",
+        \\{"settings":{"layout":"dwindle",
         \\ "gaps":{"inner":19,"outer":{"left":23,"right":29},"outer.left":31},
         \\ "gaps.inner":37,"gaps.outer":{"left":41,"bottom":43},"gaps.outer.left":47}}
     ;
@@ -660,7 +660,7 @@ test "editing mixed dotted settings preserves unrelated precedence" {
     try std.testing.expectEqual(13, edited.config.gaps.outer.left);
     try std.testing.expectEqual(29, edited.config.gaps.outer.right);
     try std.testing.expectEqual(43, edited.config.gaps.outer.bottom);
-    try std.testing.expectEqual(.monocle, edited.config.layout);
+    try std.testing.expectEqual(.dwindle, edited.config.layout);
 }
 
 test "animation easing presets and custom bezier load and round-trip" {

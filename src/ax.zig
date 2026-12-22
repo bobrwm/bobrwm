@@ -36,6 +36,9 @@ pub const AxStrings = struct {
     tabs_attr: c.CFStringRef,
     tab_group_role: c.CFStringRef,
     system_dialog_subrole: c.CFStringRef,
+    hidden_attr: c.CFStringRef,
+    minimized_attr: c.CFStringRef,
+    fullscreen_attr: c.CFStringRef,
 };
 
 var g_strings: ?AxStrings = null;
@@ -78,6 +81,9 @@ pub fn strings() ?*const AxStrings {
         "AXTabs",
         "AXTabGroup",
         "AXSystemDialog",
+        "AXHidden",
+        "AXMinimized",
+        "AXFullScreen",
     };
     var refs: [names.len]c.CFStringRef = undefined;
 
@@ -117,6 +123,9 @@ pub fn strings() ?*const AxStrings {
         .tabs_attr = refs[22],
         .tab_group_role = refs[23],
         .system_dialog_subrole = refs[24],
+        .hidden_attr = refs[25],
+        .minimized_attr = refs[26],
+        .fullscreen_attr = refs[27],
     };
     return &g_strings.?;
 }

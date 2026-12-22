@@ -82,6 +82,26 @@ pub const WindowCatalog = struct {
         return self.entries[0..self.count];
     }
 
+    /// A tab group owns one workspace slot even when its leader is suppressed.
+    /// Borrow the catalog in order; don't insert or remove windows mid-walk.
+    pub fn leaders(self: *const WindowCatalog, space_key: SpaceKey) Leaders {
+        return .{ .remaining = self.items(), .space_key = space_key };
+    }
+
+    const Leaders = struct {
+        remaining: []const ManagedWindow,
+        space_key: SpaceKey,
+
+        pub fn next(self: *Leaders) ?*const ManagedWindow {
+            while (self.remaining.len != 0) {
+                const win = &self.remaining[0];
+                self.remaining = self.remaining[1..];
+                if (win.tab_leader_window_id == win.window_id and win.space_key.eql(self.space_key)) return win;
+            }
+            return null;
+        }
+    };
+
     pub fn get(self: *const WindowCatalog, window_id: WindowId) ?ManagedWindow {
         const index = self.findIndex(window_id) orelse return null;
         return self.entries[index];
@@ -182,13 +202,12 @@ pub const WindowCatalog = struct {
         return true;
     }
 
-    pub fn swapSpaceKeys(self: *WindowCatalog, source_key: SpaceKey, target_key: SpaceKey) void {
+    /// Selection never changes membership, workspace ownership or layout.
+    pub fn selectTab(self: *WindowCatalog, window_id: WindowId) void {
+        const member = self.get(window_id) orelse return;
+        if (!member.is_suppressed) return;
         for (self.entries[0..self.count]) |*entry| {
-            if (entry.space_key.eql(source_key)) {
-                entry.space_key = target_key;
-            } else if (entry.space_key.eql(target_key)) {
-                entry.space_key = source_key;
-            }
+            if (entry.tab_leader_window_id == member.tab_leader_window_id) entry.is_suppressed = entry.window_id != window_id;
         }
     }
 

@@ -49,8 +49,9 @@ pub const Config = struct {
     /// an app. Only read when migrating a `config.zon`, which turns each entry
     /// into a `bobrwm.app_rules.add`.
     workspace_assignments: []const WorkspaceAssignment = &.{},
-    /// Names for the managed workspaces. The number of names is the workspace
-    /// count; when omitted, bobrwm manages 10 unnamed workspaces. At most 10.
+    /// Names for virtual workspaces, numbered globally across all displays.
+    /// The number of names sets the total count (at most 10). When omitted,
+    /// bobrwm manages 10 unnamed workspaces.
     ///
     /// Workspace IDs stay 1-based, so four names create workspaces 1 through
     /// 4, and keybinds and app rules must reference workspaces in that range.
@@ -76,17 +77,18 @@ pub const Config = struct {
     ///
     ///     bobrwm.settings.set{ gaps = { inner = 4, outer = { left = 4, right = 4, top = 4, bottom = 4 } } }
     gaps: Gaps = .{},
-    /// Tiling algorithm: `"bsp"` for binary space partitioning, or `"monocle"`
-    /// to show each window fullscreen.
+    /// Tiling algorithm: `"bsp"` splits a chosen tile; `"dwindle"` keeps
+    /// splitting the newest tile, alternating left/right and top/bottom.
+    /// Floating windows stay outside either layout.
     layout: tiling.LayoutKind = .bsp,
     /// Axis used when a BSP tile splits. `"auto"` picks the axis from the
     /// target tile's shape, `"horizontal"` always splits left/right, and
     /// `"vertical"` always splits top/bottom.
     bsp_split: tiling.SplitMode = .auto,
-    /// Which tile a new window splits: `"focused"`, `"first"`, `"last"`, or
+    /// Which BSP tile a new window splits: `"focused"`, `"first"`, `"last"`, or
     /// `"min_depth"` (the shallowest leaf).
     bsp_insert_point: tiling.InsertionPointPolicy = .focused,
-    /// Ratio for newly created BSP splits. Must be a finite value from 0.1
+    /// Ratio for new splits in either layout. Must be a finite value from 0.1
     /// through 0.9.
     bsp_split_ratio: f64 = 0.5,
     /// Side a new window takes when it splits a tile: `"second"` is
@@ -269,20 +271,11 @@ pub const Action = enum(u8) {
     toggle_float = 28,
     /// Move the active workspace to the display given as `{ display = n }`:
     /// 1 through 8, `"next"`, or `"previous"`.
-    /// The workspace moves with its desktop, so every window on it comes
-    /// along. It lands just before the workspace that display showed, which
-    /// stays right after it, hidden. The display you left shows the desktop
-    /// beside the one that moved. Neither display animates.
-    ///
-    /// A display always shows a workspace. When you move the only one it
-    /// has, it takes the workspace the other display was showing, so the two
-    /// displays trade.
+    /// Its windows move with it and its workspace number stays the same.
     move_workspace_to_display = 29,
-    /// Switch to the previous workspace. At the first workspace, the key
-    /// passes through so native Spaces can handle it.
+    /// Switch to the previous workspace on the focused display.
     focus_previous_workspace = 30,
-    /// Switch to the next workspace. At the last workspace, the key passes
-    /// through so native Spaces can handle it.
+    /// Switch to the next workspace on the focused display.
     focus_next_workspace = 31,
     /// Toggle inactive-window dimming, regardless of `dimmed_inactive.enabled`.
     toggle_dimming = 32,
@@ -300,12 +293,11 @@ pub const Action = enum(u8) {
     /// Reload the config file, keeping the current config if the new one is
     /// invalid.
     reload_config = 38,
-    /// Grow the focused tiled window by moving its nearest BSP split 5
+    /// Grow the focused tiled window by moving its nearest split 5
     /// percentage points, within the 10–90% split limits. No effect on
-    /// floating or fullscreen windows, monocle layouts, or a workspace with
-    /// one tiled window.
+    /// floating or fullscreen windows, or a workspace with one tiled window.
     resize_grow = 39,
-    /// Shrink the focused tiled window by moving its nearest BSP split 5
+    /// Shrink the focused tiled window by moving its nearest split 5
     /// percentage points. Same limits as `resize_grow`.
     resize_shrink = 40,
 
@@ -391,8 +383,7 @@ pub const AppRule = struct {
 };
 
 pub const SwipeConfig = struct {
-    /// Switch workspaces on horizontal native Space swipes. Gestures at the
-    /// first or last workspace are consumed without switching.
+    /// Swipe horizontally to switch workspaces on the focused display.
     enabled: bool = false,
     /// Reverse the swipe direction.
     reverse: bool = false,
@@ -456,7 +447,7 @@ pub const default_keybinds = blk: {
         .{ .key = "l", .mods = .{ .alt = true }, .action = .focus_right },
         // alt+return → toggle split
         .{ .key = "return", .mods = .{ .alt = true }, .action = .toggle_split },
-        // ctrl+left/right → traverse workspaces, pass through at native Space edges
+        // ctrl+left/right → traverse workspaces on the focused display
         .{ .key = "left", .mods = .{ .ctrl = true }, .action = .focus_previous_workspace },
         .{ .key = "right", .mods = .{ .ctrl = true }, .action = .focus_next_workspace },
         // alt+shift+hjkl → swap window with the neighbour in that direction

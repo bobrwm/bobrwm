@@ -93,12 +93,6 @@ pub const ActiveWorkspace = struct {
     y: f64,
 };
 
-/// Managed application processes for one logical workspace.
-pub const WorkspaceProcesses = struct {
-    workspace_id: u8,
-    process_ids: []const i32,
-};
-
 extern fn bw_menubar_init(callbacks: Callbacks, config_path: ?[*:0]const u8) void;
 extern fn bw_menubar_deinit() void;
 extern fn bw_menubar_set_workspaces(workspaces: ?[*]const Workspace, count: usize) void;
@@ -107,7 +101,6 @@ extern fn bw_menubar_set_settings(settings: Settings) void;
 extern fn bw_menubar_set_app_rules(rules: ?[*]const AppRule, count: usize) void;
 extern fn bw_menubar_set_message(message: [*:0]const u8) void;
 extern fn bw_menubar_set_config_status(success: bool, message: [*:0]const u8) void;
-extern fn bw_menubar_set_spaces_warnings(rearranges_automatically: bool, displays_share_spaces: bool) void;
 
 /// Strings handed across the ABI are borrowed for the duration of the call,
 /// but a whole row array is passed at once, so every name and shortcut key in
@@ -231,32 +224,32 @@ pub fn updateWorkspaceMenu(
 
 /// Publish reducer-derived logical workspace state.
 pub fn updateState(
-    summaries: []const state_mod.WorkspaceSummary,
-    active_workspaces: []const ActiveWorkspace,
-    workspace_processes: []const WorkspaceProcesses,
+    model: *const state_mod.Model,
+    workspace_count: u8,
+    active_workspaces: []ActiveWorkspace,
 ) void {
     if (!g_initialized) return;
-    std.debug.assert(summaries.len > 0 and summaries.len <= workspace_mod.max_workspaces);
     std.debug.assert(active_workspaces.len <= workspace_mod.max_displays);
-    std.debug.assert(workspace_processes.len == summaries.len);
+    sortActiveWorkspaces(active_workspaces);
 
-    var ordered: [workspace_mod.max_displays]ActiveWorkspace = undefined;
-    @memcpy(ordered[0..active_workspaces.len], active_workspaces);
-    sortActiveWorkspaces(ordered[0..active_workspaces.len]);
-
+    const summaries = model.workspaceSummaries(workspace_count);
+    // Each window contributes at most one PID. Keep every row live until
+    // Swift has consumed the batch, writing directly into its final slice.
+    var storage: [state_mod.max_managed_windows]i32 = undefined;
+    var used: usize = 0;
     var states: [workspace_mod.max_workspaces]WorkspaceState = undefined;
-    for (summaries, 0..) |summary, index| {
-        const processes = workspace_processes[index];
-        std.debug.assert(processes.workspace_id == summary.workspace_id);
+    for (summaries[0..workspace_count], 0..) |summary, index| {
+        const pids = model.workspaceProcessIds(summary.workspace_id, storage[used..]);
+        used += pids.len;
         var display_order: u8 = std.math.maxInt(u8);
-        for (ordered[0..active_workspaces.len], 0..) |active, order| {
+        for (active_workspaces, 0..) |active, order| {
             if (active.workspace_id != summary.workspace_id) continue;
             display_order = @intCast(order);
             break;
         }
         states[index] = .{
-            .process_ids = if (processes.process_ids.len == 0) null else processes.process_ids.ptr,
-            .process_count = processes.process_ids.len,
+            .process_ids = if (pids.len == 0) null else pids.ptr,
+            .process_count = pids.len,
             .window_count = summary.window_count,
             .id = summary.workspace_id,
             .is_active = summary.is_active,
@@ -265,7 +258,7 @@ pub fn updateState(
         };
     }
 
-    bw_menubar_set_state(&states, summaries.len);
+    bw_menubar_set_state(&states, workspace_count);
 }
 
 /// Temporarily replace the menu bar chips with a status message. The UI copies
@@ -279,13 +272,6 @@ pub fn setMessage(message: [*:0]const u8) void {
 pub fn setConfigStatus(success: bool, message: [*:0]const u8) void {
     if (!g_initialized) return;
     bw_menubar_set_config_status(success, message);
-}
-
-/// Show or clear the warnings for Mission Control settings that break
-/// workspace numbering.
-pub fn setSpacesWarnings(rearranges_automatically: bool, displays_share_spaces: bool) void {
-    if (!g_initialized) return;
-    bw_menubar_set_spaces_warnings(rearranges_automatically, displays_share_spaces);
 }
 
 /// The config's key name, or null when unbound.

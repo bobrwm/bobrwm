@@ -141,7 +141,6 @@ pub fn reduceWindowRemoved(transition: *Transition, window_id: WindowId) void {
         transition.model.layout.contains(window.space_key, window_id);
 
     pointer_reducer.removeWindowFromPointerState(transition, window_id);
-    _ = transition.model.pending_native_window_moves.remove(window_id);
     std.debug.assert(transition.model.windows.remove(window_id));
     transition.model.geometry.forget(window_id);
     transition.addEffect(.{ .window_removed = .{

@@ -108,7 +108,7 @@ test "settings UI layer" {
     var diagnostics: std.ArrayList(config_layer.Diagnostic) = .empty;
     try load(arena.allocator(), "settings.json",
         \\{
-        \\  "settings": { "gaps": { "inner": 12 }, "layout": "monocle" },
+        \\  "settings": { "gaps": { "inner": 12 }, "layout": "dwindle" },
         \\  "keybinds": [
         \\    { "key": "alt+1", "action": "focus_workspace", "args": { "workspace": 1 } },
         \\    { "unbind": "alt+h" },

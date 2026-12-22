@@ -10,6 +10,8 @@ final class MenuBarController: NSObject, StatusMenuActions {
     private let statusMenu = StatusMenu()
     private let statusModel = StatusModel()
     private let statusView: StatusBarHostingView
+    private var nextChipUpdate = DispatchTime.now()
+    private var pendingChips: [StatusModel.Chip]?
 
     private var applicationNamesByProcessID: [Int32: String] = [:]
 
@@ -90,11 +92,10 @@ final class MenuBarController: NSObject, StatusMenuActions {
         }
         applicationNamesByProcessID = currentNames
 
-        statusModel.message = nil
         settingsModel.setWorkspaceStates(states)
         statusMenu.update(settingsModel.workspaces)
 
-        statusModel.chips = settingsModel.workspaces
+        let chips = settingsModel.workspaces
             .filter(\.isActive)
             .sorted {
                 let leftOrder = states[$0.id]?.displayOrder ?? UInt8.max
@@ -105,26 +106,40 @@ final class MenuBarController: NSObject, StatusMenuActions {
         statusItem.button?.setAccessibilityValue(
             settingsModel.workspaces.first(where: \.isFocused)?.label)
 
+        // AppKit redraws several status item replicas per change. Show a
+        // single switch immediately; during bursts paint only the latest
+        // label every two 60 Hz frames. Menu and accessibility stay current.
+        if pendingChips != nil {
+            pendingChips = chips
+        } else if DispatchTime.now() >= nextChipUpdate {
+            showChips(chips)
+        } else if statusModel.message != nil || chips != statusModel.chips {
+            pendingChips = chips
+            DispatchQueue.main.asyncAfter(deadline: nextChipUpdate) { [weak self] in
+                guard let self, let latest = self.pendingChips else { return }
+                self.pendingChips = nil
+                self.showChips(latest)
+            }
+        }
+    }
+
+    private func showChips(_ chips: [StatusModel.Chip]) {
+        guard statusModel.message != nil || statusModel.chips != chips else { return }
+        nextChipUpdate = .now() + .milliseconds(33)
+        if statusModel.message != nil { statusModel.message = nil }
+        statusModel.chips = chips
         scheduleResize()
     }
 
     func setMessage(_ message: String) {
+        pendingChips = nil
+        guard statusModel.message != message else { return }
         statusModel.message = message
         scheduleResize()
     }
 
     func setConfigStatus(succeeded: Bool, message: String) {
         settingsModel.setConfigStatus(succeeded: succeeded, message: message)
-    }
-
-    func setSpacesWarnings(_ warnings: [SpacesWarning]) {
-        settingsModel.setSpacesWarnings(warnings)
-        statusMenu.setSpacesWarnings(warnings, target: self)
-        statusModel.isSpacesWarningShown = !warnings.isEmpty
-        statusItem.button?.toolTip = warnings.isEmpty
-            ? nil
-            : warnings.map(\.summary).joined(separator: "\n")
-        scheduleResize()
     }
 
     func showSettingsIfPermissionRequired() {
@@ -168,13 +183,14 @@ final class MenuBarController: NSObject, StatusMenuActions {
         let width = statusView.fittingSize.width
         guard width > 0 else { return }
 
-        statusView.frame = NSRect(
+        let frame = NSRect(
             x: 0,
             y: 0,
             width: width,
             height: NSStatusBar.system.thickness
         )
-        statusItem.length = width
+        if statusView.frame != frame { statusView.frame = frame }
+        if statusItem.length != width { statusItem.length = width }
     }
 
     // The settings model keeps runtime state across reloads.
@@ -186,7 +202,6 @@ final class MenuBarController: NSObject, StatusMenuActions {
     func reloadConfig(_ sender: NSMenuItem) { _ = callbacks.reload_config() }
     func openConfig(_ sender: NSMenuItem) { callbacks.open_config() }
     func showSettings(_ sender: NSMenuItem) { settingsWindow.show() }
-    func openSpacesSettings(_ sender: NSMenuItem) { SpacesWarning.openSettings() }
 
     // An accessory app is never frontmost, so the panel would open behind
     // the current app without activating first.
@@ -290,14 +305,6 @@ public func menuBarSetAppRules(_ rules: UnsafePointer<BWAppRule>?, _ count: Int)
 public func menuBarSetMessage(_ message: UnsafePointer<CChar>?) {
     guard let controller, let message = borrowedString(message) else { return }
     controller.setMessage(message)
-}
-
-@_cdecl("bw_menubar_set_spaces_warnings")
-public func menuBarSetSpacesWarnings(_ rearrangesAutomatically: Bool, _ displaysShareSpaces: Bool) {
-    var warnings: [SpacesWarning] = []
-    if rearrangesAutomatically { warnings.append(.rearrangesAutomatically) }
-    if displaysShareSpaces { warnings.append(.displaysShareSpaces) }
-    controller?.setSpacesWarnings(warnings)
 }
 
 @_cdecl("bw_menubar_set_config_status")

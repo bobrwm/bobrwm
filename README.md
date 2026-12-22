@@ -168,75 +168,66 @@ without writing it.
 
 ### Workspaces
 
-Each bobrwm workspace is assigned to exactly one ordinary Mission Control
-Space across all displays. At startup, the primary display receives the lowest
-workspace numbers in native ordinal order, so BobrWM workspace 1 maps to its
-native Space 1. Secondary displays follow in stable display order, with at
-least one workspace reserved for each. After startup, each workspace keeps its
-Space: switching, moving windows, and disconnecting or reconnecting a monitor
-never renumber workspaces, so keybinds and rules keep naming the same windows.
-When a monitor goes away, its workspaces move to the remaining displays, and
-windows macOS piles onto another workspace are sent back to their own. A
-reconnected monitor that comes back with a fresh Space takes over the
-highest-numbered workspace of a display that has several.
+BobrWM workspaces are virtual. One ordinary macOS desktop per display is
+enough. BobrWM doesn't create, delete or switch Mission Control Spaces, and
+its workspaces don't appear as separate desktops in Mission Control. A display
+showing a native full-screen app can't switch virtual workspaces until you
+return to an ordinary desktop.
 
-Configure at least as many ordinary Mission Control Spaces in total as BobrWM
-workspaces, with at least one on every managed display. BobrWM creates missing
-Spaces on the primary display. It removes extra Spaces only when they are empty
-and hold no workspace; extras that still have windows stay, unnumbered, because
-destroying them would make macOS merge their windows into another workspace. It
-watches the native topology while running and reapplies this after external
-Space creation or deletion.
+By default there are 10 unnamed workspaces, numbered globally from 1. A
+nonempty `workspace_names` list sets both the names and the count. Restart
+BobrWM after changing the count. Allow at least one workspace per display.
 
-Full-screen application spaces are ignored when assigning workspace numbers,
-but are crossed when switching. Switching uses the
-high-velocity synthetic Dock gesture pioneered by InstantSpaceSwitcher;
-on macOS 27 and later, BobrWM also supplies the serialized IOHID payload now
-required by Dock. Window moves and topology queries use private, undocumented
-APIs. Either path can break on a future macOS release. BobrWM waits for the
-native transition to settle, then reconciles the landed Space against
-WindowServer without injecting a second gesture from stale intermediate state.
-Rapid switch requests are serialized at native Space-change confirmations;
-while one is in flight, the newest requested workspace replaces older queued
-requests.
+Each managed display has its own active workspace. At startup, the primary
+display gets workspace 1, other displays get one each, and the remaining
+workspaces stay on the primary display. Select a number to focus that
+workspace on its display. `Ctrl+Left` and `Ctrl+Right` step through only the
+focused display's workspaces, without wrapping. `move_workspace_to_display`
+moves the active workspace and its windows without changing its number. If
+it's the source display's only workspace, the two displays swap workspaces.
+
+### Window parking and recovery
+
+When you switch, BobrWM moves inactive windows to the screen edge instead of
+minimizing them. A thin strip may remain visible. These are still ordinary
+windows, so macOS features such as Mission Control may show them together.
+
+Quit from the menu bar to let BobrWM restore parked windows. If BobrWM stops
+unexpectedly, relaunch it to retry recovery. BobrWM saves window positions
+before parking and restores only windows that still match the recorded app
+process and parked position. This recovers window positions, not a saved
+workspace session.
+
+### Tiling layouts
+
+By default, BobrWM uses **BSP** and splits the focused tile. `bsp_insert_point`
+chooses which tile to split and `bsp_split` controls the axis. **Dwindle**
+keeps splitting the newest tile, alternating left/right and top/bottom.
+Both use `bsp_split_ratio` for new splits (default `0.5`) and leave floating
+windows outside the layout. To select Dwindle in `init.lua`:
+
+```lua
+bobrwm.settings.set("layout", "dwindle")
+```
 
 ### Trackpad swipes
 
-Enable trackpad workspace switching in the main bobrwm config:
+Trackpad switching is off by default. To enable it in `init.lua`:
 
-```zon
-.swipe = .{
-    .enabled = true,
-    .reverse = false,
-},
+```lua
+bobrwm.settings.set{ swipe = { enabled = true, reverse = false } }
 ```
 
-BobrWM intercepts macOS's native horizontal Spaces gesture and immediately
-requests the adjacent bobrwm workspace. The finger count comes from **System
-Settings → Trackpad → More Gestures → Swipe between full-screen applications**;
-it is not duplicated in bobrwm's config. Vertical Mission Control and App
-Exposé gestures pass through unchanged.
+On an ordinary desktop, each horizontal swipe steps at most one workspace on
+the focused display. At either end, swiping past the boundary does nothing
+instead of switching macOS Spaces. Set `reverse = true` to flip direction.
 
-BobrWM starts the listener itself and uses its existing Accessibility grant.
-Horizontal gestures are consumed for their complete lifetime. At the first or
-last bobrwm workspace no switch occurs; that boundary gesture cannot safely be
-handed back to the Dock after its opening events were already suppressed.
-
-To diagnose swipe/keyboard switching, run:
-
-```bash
-zig build run -Doptimize=ReleaseFast -Dlog_level=debug
-```
-
-Debug logs include gesture phases and raw progress/velocity, source PID and
-synthetic marker, recognition state before/after, event disposition, and
-observed/desired/target workspaces with pending switch epochs. Synthetic posting
-logs include phase, direction, and marker to compare with tap delivery; a
-pre-post event timestamp may be zero until macOS stamps it. Look for
-`orphan=true`, ignored-event reasons, boundary decisions, and tap resets/timeouts.
-Routine in-progress motion and gesture companions are omitted to limit callback
-logging overhead. Debug logs also appear in stderr for optimized builds;
-normal release builds compile these diagnostics out.
+BobrWM uses its existing Accessibility grant. macOS recognizes the gesture
+and sends BobrWM the same horizontal swipe event for either finger count.
+Choose three fingers, four fingers, or both where available in
+**System Settings → Trackpad → More Gestures → Swipe between full-screen
+applications**. Vertical Mission Control and App Exposé gestures pass through,
+as do swipes when the focused display shows a native full-screen app.
 
 ## Development
 

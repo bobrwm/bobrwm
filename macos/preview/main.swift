@@ -41,14 +41,12 @@ final class PreviewMenuActions: NSObject, StatusMenuActions {
     func openConfig(_ sender: NSMenuItem) {}
     func showAbout(_ sender: NSMenuItem) {}
     func showSettings(_ sender: NSMenuItem) {}
-    func openSpacesSettings(_ sender: NSMenuItem) {}
     func quit(_ sender: NSMenuItem) {}
 }
 
 /// Display order can differ from numeric workspace order.
-func makeStatusModel(isSpacesWarningShown: Bool = false) -> StatusModel {
+func makeStatusModel() -> StatusModel {
     let model = StatusModel()
-    model.isSpacesWarningShown = isSpacesWarningShown
     model.chips = makeSettingsModel(accessibilityGranted: true).workspaces
         .filter(\.isActive)
         .reversed()
@@ -80,8 +78,7 @@ struct StatusPreview: View {
 @MainActor
 func renderMenu(
     path: String,
-    appearance: NSAppearance.Name,
-    spacesWarnings: [SpacesWarning] = []
+    appearance: NSAppearance.Name
 ) -> Bool {
     let model = makeSettingsModel(accessibilityGranted: true)
     let actions = PreviewMenuActions()
@@ -90,9 +87,7 @@ func renderMenu(
         workspaces: model.workspaces,
         target: actions
     )
-    statusMenu.setSpacesWarnings(spacesWarnings, target: actions)
-    // The first warning's row, or the first workspace row of the plain menu.
-    let highlightIndex = spacesWarnings.isEmpty ? 3 : 1
+    let highlightIndex = 3
     NSApplication.shared.appearance = NSAppearance(named: appearance)
 
     // The menu window can take a few ticks to appear.
@@ -142,13 +137,11 @@ func renderMenu(
 }
 
 func makeSettingsModel(
-    accessibilityGranted: Bool,
-    spacesWarnings: [SpacesWarning] = []
+    accessibilityGranted: Bool
 ) -> SettingsModel {
     let model = SettingsModel(
         configPath: "/Users/example/.config/bobrwm/init.lua",
-        accessibilityGranted: accessibilityGranted,
-        spacesWarnings: spacesWarnings
+        accessibilityGranted: accessibilityGranted
     )
     model.setWorkspaces(samples.map {
         WorkspaceInfo(id: $0.id, name: $0.name, shortcut: $0.shortcut)
@@ -329,22 +322,13 @@ func renderAll(into directory: String) -> Bool {
             path: "\(directory)/status-\(suffix).png",
             appearance: appearance
         ) && ok
-        ok = render(
-            StatusPreview(statusModel: makeStatusModel(isSpacesWarningShown: true), scheme: scheme)
-                .environment(\.colorScheme, scheme),
-            path: "\(directory)/status-spaces-warning-\(suffix).png",
-            appearance: appearance
-        ) && ok
         ok = renderMenu(path: "\(directory)/menu-\(suffix).png", appearance: appearance) && ok
-        ok = renderMenu(
-            path: "\(directory)/menu-spaces-warning-\(suffix).png",
-            appearance: appearance,
-            spacesWarnings: SpacesWarning.allCases
-        ) && ok
+        let dwindle = makeSettingsModel(accessibilityGranted: true)
+        dwindle.settings.layout = .dwindle
         ok = renderPane(
-            .general,
-            model: makeSettingsModel(accessibilityGranted: true, spacesWarnings: SpacesWarning.allCases),
-            path: "\(directory)/settings-spaces-warning-\(suffix).png",
+            .tiling,
+            model: dwindle,
+            path: "\(directory)/settings-dwindle-\(suffix).png",
             scheme: scheme,
             appearance: appearance
         ) && ok
